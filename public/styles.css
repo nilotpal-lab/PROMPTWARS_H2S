@@ -53,7 +53,7 @@ html {
   -webkit-tap-highlight-color: transparent;
   -webkit-text-size-adjust: 100%;
   overscroll-behavior: none;
-  scroll-padding-top: 88px;
+  scroll-padding-top: 120px;
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans Devanagari", "Kohinoor Devanagari", sans-serif;
@@ -270,15 +270,37 @@ button:active,
   transform: scale(0.97);
 }
 
+button:disabled,
+[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.58;
+  filter: grayscale(25%);
+  box-shadow: none;
+}
+
+.btn-secondary:disabled,
+.btn-secondary[aria-disabled="true"],
+.quick-chip-btn:disabled,
+.quick-chip-btn[aria-disabled="true"] {
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  border-color: var(--border-hairline);
+}
+
+button:disabled:active,
+[aria-disabled="true"]:active {
+  transform: none;
+}
+
 @media (hover: hover) and (pointer: fine) {
-  .btn-primary:hover {
+  .btn-primary:not(:disabled):not([aria-disabled="true"]):hover {
     background: var(--accent-hover);
     border-color: var(--accent-hover);
   }
-  .btn-secondary:hover,
-  .chip-btn:hover,
-  .tab-btn:hover,
-  .quick-chip-btn:hover {
+  .btn-secondary:not(:disabled):not([aria-disabled="true"]):hover,
+  .chip-btn:not(:disabled):not([aria-disabled="true"]):hover,
+  .tab-btn:not(:disabled):not([aria-disabled="true"]):hover,
+  .quick-chip-btn:not(:disabled):not([aria-disabled="true"]):hover {
     background: var(--bg-raised);
   }
 }
@@ -1345,6 +1367,38 @@ select[aria-invalid="true"] {
   .math-disclosure summary:active,
   .skip-link:active {
     transform: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .btn,
+  .lang-btn,
+  .chip-btn,
+  .tab-btn,
+  .quick-chip-btn {
+    border: 1px solid ButtonText;
+    forced-color-adjust: auto;
+  }
+
+  button:disabled,
+  [aria-disabled="true"] {
+    border-color: GrayText;
+    color: GrayText;
+    opacity: 1;
+  }
+
+  .lang-btn[aria-pressed="true"],
+  .chip-btn[aria-pressed="true"],
+  .tab-btn[aria-selected="true"] {
+    background: Highlight;
+    color: HighlightText;
+    border: 2px solid Highlight;
+  }
+
+  .chip-check.is-selected,
+  .toggle-row.is-selected {
+    border: 2px solid Highlight;
+    font-weight: 600;
   }
 }
 

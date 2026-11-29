@@ -29,14 +29,16 @@ function asyncHandler(fn) {
 }
 
 /**
- * Send consistent JSON error envelope.
+ * Send consistent non-cacheable JSON error envelope.
  * @param {express.Response} res
  * @param {number} status
  * @param {string} code
  * @param {string} message
  * @param {number} [retryAfterSec]
+ * @returns {void}
  */
 function sendError(res, status, code, message, retryAfterSec) {
+  res.setHeader('Cache-Control', 'no-store');
   res.status(status).json({
     error: {
       code,
@@ -68,6 +70,7 @@ function rateLimitMiddleware(limiter, prefix) {
 /**
  * Configure security headers matching vercel.json CSP and policies 100%.
  * @param {express.Express} app
+ * @returns {void}
  */
 function applySecurityMiddleware(app) {
   app.disable('x-powered-by');
@@ -81,6 +84,10 @@ function applySecurityMiddleware(app) {
           'style-src': ["'self'"],
           'img-src': ["'self'", 'data:'],
           'connect-src': ["'self'"],
+          'font-src': ["'none'"],
+          'media-src': ["'none'"],
+          'worker-src': ["'none'"],
+          'manifest-src': ["'none'"],
           'object-src': ["'none'"],
           'base-uri': ["'self'"],
           'form-action': ["'self'"],
@@ -108,33 +115,53 @@ function isJsonSyntaxError(err) {
   return err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400);
 }
 
+const KNOWN_HTTP_ERRORS = [
+  {
+    match: (err) => err?.code === 'CITY_NOT_FOUND' || err?.statusCode === 404,
+    status: 404,
+    code: 'CITY_NOT_FOUND',
+    message: 'City not found. Try a major Indian city or select a preset.'
+  },
+  {
+    match: (err) => err?.code === 'GEOCODER_UNAVAILABLE' || err?.statusCode === 503,
+    status: 503,
+    code: 'GEOCODER_UNAVAILABLE',
+    message: 'Location lookup temporarily unavailable. Please try a preset or retry.'
+  },
+  {
+    match: (err) => err?.type === 'entity.too.large' || err?.status === 413,
+    status: 413,
+    code: 'PAYLOAD_TOO_LARGE',
+    message: 'Request payload exceeds 16kb limit'
+  },
+  {
+    match: isJsonSyntaxError,
+    status: 400,
+    code: 'INVALID_JSON',
+    message: 'Malformed JSON payload'
+  }
+];
+
 /**
- * Handle known structured HTTP error conditions (404 city, 413 payload, 400 JSON).
+ * Handle known structured HTTP error conditions (404 city, 503 geocoder, 413 payload, 400 JSON).
  * @param {unknown} err
  * @param {express.Response} res
  * @returns {boolean}
  */
 function handleKnownHttpError(err, res) {
-  if (err?.code === 'CITY_NOT_FOUND' || err?.statusCode === 404) {
-    res.setHeader('Cache-Control', 'no-store');
-    sendError(res, 404, 'CITY_NOT_FOUND', 'City not found. Try a major Indian city or select a preset.');
-    return true;
+  const mapped = KNOWN_HTTP_ERRORS.find((entry) => entry.match(err));
+  if (!mapped) {
+    return false;
   }
-  if (err?.type === 'entity.too.large' || err?.status === 413) {
-    sendError(res, 413, 'PAYLOAD_TOO_LARGE', 'Request payload exceeds 16kb limit');
-    return true;
-  }
-  if (isJsonSyntaxError(err)) {
-    sendError(res, 400, 'INVALID_JSON', 'Malformed JSON payload');
-    return true;
-  }
-  return false;
+  sendError(res, mapped.status, mapped.code, mapped.message);
+  return true;
 }
 
 /**
  * Register global JSON parse, payload-size, and unexpected error handlers.
  * @param {express.Express} app
  * @param {readonly string[]} secrets
+ * @returns {void}
  */
 function applyErrorMiddleware(app, secrets) {
   app.use((err, _req, res, _next) => {
@@ -181,6 +208,7 @@ function collectEnvSecrets(env) {
  * @param {Record<string, string | undefined>} env
  * @param {() => number} now
  * @param {number} maxRequests
+ * @returns {ReturnType<typeof createSlidingRateLimiter> | ReturnType<typeof createDistributedRateLimiter>}
  */
 function buildRateLimiter(env, now, maxRequests) {
   const fallbackLimiter = createSlidingRateLimiter({ windowMs: 60_000, maxRequests, now });
@@ -200,36 +228,44 @@ function buildRateLimiter(env, now, maxRequests) {
 }
 
 /**
- * Create the configured Express application without binding a listening port.
- * @param {{
- *   env?: Record<string, string | undefined>,
- *   now?: () => number,
- *   airQualityService?: ReturnType<typeof createAirQualityService>,
- *   geminiService?: ReturnType<typeof createGeminiService>,
- *   aqiLimiter?: ReturnType<typeof createSlidingRateLimiter>,
- *   aiLimiter?: ReturnType<typeof createSlidingRateLimiter>,
- *   publicDir?: string
- * }} [deps]
- * @returns {express.Express}
+ * Resolve grounded air quality snapshot, active focus profile, and household impact
+ * for /api/plan and /api/chat requests.
+ * @param {ReturnType<typeof createAirQualityService>} airQualityService
+ * @param {Record<string, unknown>} params
+ * @param {string} lang
+ * @returns {Promise<{ snapshot: Record<string, unknown>, focusProfile: string, impact: Record<string, unknown> }>}
  */
-export function createApp(deps = {}) {
-  const env = deps.env ?? process.env;
-  const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
-  const airQualityService = deps.airQualityService ?? createAirQualityService({ env, now });
-  const geminiService = deps.geminiService ?? createGeminiService({ env, now });
-  const aqiLimiter = deps.aqiLimiter ?? buildRateLimiter(env, now, 60);
-  const aiLimiter = deps.aiLimiter ?? buildRateLimiter(env, now, 15);
-  const publicDir = deps.publicDir ?? DEFAULT_PUBLIC_DIR;
-  const secrets = collectEnvSecrets(env);
+async function resolveRequestContext(airQualityService, params, lang) {
+  const snapshot = await airQualityService.getAirQuality({
+    preset: params.preset,
+    city: params.city,
+    lat: params.lat,
+    lon: params.lon,
+    calibratedAqi: params.calibratedAqi,
+    calibratedPm25: params.calibratedPm25,
+    lang
+  });
+  const focusProfile =
+    params.profile ?? (Array.isArray(params.profiles) ? params.profiles[0] : undefined) ?? 'commuter';
+  const impact = calculateHouseholdImpact({
+    ...params,
+    profile: focusProfile,
+    outdoorPm25: Number(snapshot.current.pm25)
+  });
+  return { snapshot, focusProfile, impact };
+}
 
-  const app = express();
-  if (shouldTrustProxy(env)) {
-    app.set('trust proxy', 1);
-  }
-
-  applySecurityMiddleware(app);
-  app.use('/api', express.json({ limit: '16kb', strict: true }));
-
+/**
+ * Register /api/health and /api/aqi routes.
+ * @param {express.Express} app
+ * @param {{
+ *   airQualityService: ReturnType<typeof createAirQualityService>,
+ *   aqiLimiter: ReturnType<typeof createSlidingRateLimiter> | ReturnType<typeof createDistributedRateLimiter>,
+ *   now: () => number
+ * }} deps
+ * @returns {void}
+ */
+function registerHealthAndAqiRoutes(app, { airQualityService, aqiLimiter, now }) {
   app.get('/api/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -258,7 +294,19 @@ export function createApp(deps = {}) {
       res.json(snapshot);
     })
   );
+}
 
+/**
+ * Register /api/plan and /api/chat routes plus /api 404 fallback.
+ * @param {express.Express} app
+ * @param {{
+ *   airQualityService: ReturnType<typeof createAirQualityService>,
+ *   geminiService: ReturnType<typeof createGeminiService>,
+ *   aiLimiter: ReturnType<typeof createSlidingRateLimiter> | ReturnType<typeof createDistributedRateLimiter>
+ * }} deps
+ * @returns {void}
+ */
+function registerAiAndFallbackRoutes(app, { airQualityService, geminiService, aiLimiter }) {
   app.post(
     '/api/plan',
     rateLimitMiddleware(aiLimiter, 'ai'),
@@ -270,21 +318,7 @@ export function createApp(deps = {}) {
         return;
       }
       const v = check.data;
-      const snapshot = await airQualityService.getAirQuality({
-        preset: v.preset,
-        city: v.city,
-        lat: v.lat,
-        lon: v.lon,
-        calibratedAqi: v.calibratedAqi,
-        calibratedPm25: v.calibratedPm25,
-        lang: v.lang
-      });
-      const focusProfile = v.profile ?? v.profiles?.[0] ?? 'commuter';
-      const impact = calculateHouseholdImpact({
-        ...v,
-        profile: focusProfile,
-        outdoorPm25: Number(snapshot.current.pm25)
-      });
+      const { snapshot, focusProfile, impact } = await resolveRequestContext(airQualityService, v, v.lang);
       const baselinePlan = generateDeterministicPlan({ snapshot, impact, ...v, profile: focusProfile });
       const result = await geminiService.enhancePlan({ snapshot, impact, baselinePlan, validated: v });
       res.json(result);
@@ -302,22 +336,7 @@ export function createApp(deps = {}) {
         return;
       }
       const v = check.data;
-      const ctx = v.context ?? {};
-      const snapshot = await airQualityService.getAirQuality({
-        preset: ctx.preset,
-        city: ctx.city,
-        lat: ctx.lat,
-        lon: ctx.lon,
-        calibratedAqi: ctx.calibratedAqi,
-        calibratedPm25: ctx.calibratedPm25,
-        lang: v.lang
-      });
-      const profile = ctx.profile ?? (Array.isArray(ctx.profiles) ? ctx.profiles[0] : undefined) ?? 'commuter';
-      const impact = calculateHouseholdImpact({
-        ...ctx,
-        profile,
-        outdoorPm25: Number(snapshot.current.pm25)
-      });
+      const { snapshot, impact } = await resolveRequestContext(airQualityService, v.context ?? {}, v.lang);
       const result = await geminiService.answerChat({
         message: v.message,
         history: v.history,
@@ -332,11 +351,44 @@ export function createApp(deps = {}) {
   app.use('/api', (_req, res) => {
     sendError(res, 404, 'NOT_FOUND', 'API endpoint not found');
   });
+}
+
+/**
+ * Create the configured Express application without binding a listening port.
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   now?: () => number,
+ *   airQualityService?: ReturnType<typeof createAirQualityService>,
+ *   geminiService?: ReturnType<typeof createGeminiService>,
+ *   aqiLimiter?: ReturnType<typeof createSlidingRateLimiter> | ReturnType<typeof createDistributedRateLimiter>,
+ *   aiLimiter?: ReturnType<typeof createSlidingRateLimiter> | ReturnType<typeof createDistributedRateLimiter>,
+ *   publicDir?: string
+ * }} [deps]
+ * @returns {express.Express}
+ */
+export function createApp(deps = {}) {
+  const env = deps.env ?? process.env;
+  const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
+  const airQualityService = deps.airQualityService ?? createAirQualityService({ env, now });
+  const geminiService = deps.geminiService ?? createGeminiService({ env, now });
+  const aqiLimiter = deps.aqiLimiter ?? buildRateLimiter(env, now, 60);
+  const aiLimiter = deps.aiLimiter ?? buildRateLimiter(env, now, 15);
+  const publicDir = deps.publicDir ?? DEFAULT_PUBLIC_DIR;
+
+  const app = express();
+  if (shouldTrustProxy(env)) {
+    app.set('trust proxy', 1);
+  }
+
+  applySecurityMiddleware(app);
+  app.use('/api', express.json({ limit: '16kb', strict: true }));
+  registerHealthAndAqiRoutes(app, { airQualityService, aqiLimiter, now });
+  registerAiAndFallbackRoutes(app, { airQualityService, geminiService, aiLimiter });
 
   if (env.VERCEL !== '1') {
     app.use(express.static(publicDir, { index: 'index.html', maxAge: '1h', etag: true }));
   }
 
-  applyErrorMiddleware(app, secrets);
+  applyErrorMiddleware(app, collectEnvSecrets(env));
   return app;
 }

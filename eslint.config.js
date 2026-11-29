@@ -157,7 +157,7 @@ const SHARED_RULES = {
 
 export default [
   {
-    ignores: ["node_modules/**", "shots/**", ".taste-skill/**"]
+    ignores: ["node_modules/**", "shots/**", ".taste-skill/**", "coverage/**"]
   },
   {
     files: ["**/*.js"],
@@ -187,7 +187,7 @@ export default [
     rules: SHARED_RULES
   },
   {
-    files: ["server/**/*.js", "api/**/*.js", "scripts/**/*.js", "test/**/*.js"],
+    files: ["server/**/*.js", "api/**/*.js", "scripts/**/*.js", "scripts/**/*.mjs", "test/**/*.js"],
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: "module",

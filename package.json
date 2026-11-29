@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "VayuMitra — Physics-honest Urban Air Quality & Winter Smog Assistant",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
@@ -13,6 +14,7 @@
     "sync:lib": "node scripts/sync-lib.mjs",
     "lint": "eslint . --max-warnings 0",
     "test": "node --test test/*.test.js",
+    "test:e2e": "node --test test/e2e_journey.test.js",
     "test:coverage": "node --test --experimental-test-coverage test/*.test.js",
     "check": "npm run lint && npm test"
   },

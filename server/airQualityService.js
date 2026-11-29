@@ -5,13 +5,15 @@
  */
 
 import {
+  IST_OFFSET_MS,
   SCENARIO_PRESETS,
   buildAirQualitySnapshot,
   computeNaqi,
   cpcbPm25SubIndexToUgM3,
+  formatVentilationGuidance,
   usEpaPm25AqiToUgM3
 } from '../lib/aqi.js';
-import { createTtlCache } from './cache.js';
+import { createRequestCoalescer, createTtlCache } from './cache.js';
 import { safeFetch } from './httpClient.js';
 
 const FRESH_TTL_MS = 5 * 60 * 1000;
@@ -105,7 +107,7 @@ function pickClosestPresetId(lat, lon) {
  * @returns {number}
  */
 function getCurrentIstHour(epochMs) {
-  return new Date(epochMs + 330 * 60 * 1000).getUTCHours();
+  return new Date(epochMs + IST_OFFSET_MS).getUTCHours();
 }
 
 /**
@@ -114,7 +116,7 @@ function getCurrentIstHour(epochMs) {
  * @returns {string}
  */
 function getCurrentIstHourKey(epochMs) {
-  const istMs = epochMs + 330 * 60 * 1000;
+  const istMs = epochMs + IST_OFFSET_MS;
   return `${new Date(istMs).toISOString().slice(0, 13)}:00`;
 }
 
@@ -129,49 +131,46 @@ function enrichWindows(snapshot) {
   const avgNaqi = computeNaqi({ pm25: Number(vw.avgPm25) }).naqi;
   const maxNaqi = computeNaqi({ pm25: Number(psw.maxPm25) }).naqi;
 
-  const guidanceByConf = {
-    safe: {
-      en: `Open opposite windows 20-30 min during ${vw.label} (${vw.avgPm25} µg/m³).`,
-      hi: `${vw.label} (${vw.avgPm25} µg/m³) में 20-30 मिनट खिड़कियाँ खोलें।`
-    },
-    brief_only: {
-      en: `Brief 15-20 min flush only during ${vw.label} (${vw.avgPm25} µg/m³) to clear indoor CO2.`,
-      hi: `CO2 निकालने के लिए केवल ${vw.label} (${vw.avgPm25} µg/m³) में 15-20 मिनट हवा बदलें।`
-    },
-    avoid: {
-      en: `High smog (${vw.avgPm25} µg/m³): keep flush under 5 min post-cooking with purifier active.`,
-      hi: `अधिक धुंध (${vw.avgPm25} µg/m³): केवल खाना बनने के बाद 5 मिनट हवा बदलें।`
-    }
-  };
-  const g = guidanceByConf[vw.confidence] ?? guidanceByConf.brief_only;
-
   return {
-    ventilationWindow: { ...vw, avgNaqi, guidanceEn: g.en, guidanceHi: g.hi },
+    ventilationWindow: {
+      ...vw,
+      avgNaqi,
+      guidanceEn: formatVentilationGuidance(vw, 'en'),
+      guidanceHi: formatVentilationGuidance(vw, 'hi')
+    },
     peakSmogWindow: { ...psw, maxNaqi }
   };
 }
 
 /**
- * Pick best geocoding match with strong India prioritization.
- * @param {readonly Record<string, unknown>[]} results
+ * Check whether a geocoding candidate belongs to India.
+ * @param {Record<string, unknown>} entry
+ * @returns {number}
+ */
+function isIndiaCandidate(entry) {
+  return entry.country_code === 'IN' || entry.country === 'India' ? 1 : 0;
+}
+
+/**
+ * Sort comparator for geocoding candidates prioritizing India, then population.
+ * @param {Record<string, unknown>} a
+ * @param {Record<string, unknown>} b
+ * @returns {number}
+ */
+function compareGeoCandidates(a, b) {
+  const indiaDiff = isIndiaCandidate(b) - isIndiaCandidate(a);
+  if (indiaDiff !== 0) {
+    return indiaDiff;
+  }
+  return (Number(b.population) || 0) - (Number(a.population) || 0);
+}
+
+/**
+ * Format a winning geocoding entry into normalized city/lat/lon output.
+ * @param {Record<string, unknown> | undefined} top
  * @returns {{ city: string, lat: number, lon: number } | null}
  */
-function pickBestGeoResult(results) {
-  if (!Array.isArray(results) || results.length === 0) {
-    return null;
-  }
-  const scored = [...results]
-    .filter((r) => Number.isFinite(r?.latitude) && Number.isFinite(r?.longitude))
-    .sort((a, b) => {
-      const aIn = a.country_code === 'IN' || a.country === 'India' ? 1 : 0;
-      const bIn = b.country_code === 'IN' || b.country === 'India' ? 1 : 0;
-      if (aIn !== bIn) {
-        return bIn - aIn;
-      }
-      return (Number(b.population) || 0) - (Number(a.population) || 0);
-    });
-
-  const top = scored[0];
+function formatGeoResult(top) {
   if (!top) {
     return null;
   }
@@ -181,6 +180,20 @@ function pickBestGeoResult(results) {
     lat: Number(top.latitude),
     lon: Number(top.longitude)
   };
+}
+
+/**
+ * Pick best geocoding match with strong India prioritization.
+ * @param {readonly Record<string, unknown>[] | unknown} results
+ * @returns {{ city: string, lat: number, lon: number } | null}
+ */
+function pickBestGeoResult(results) {
+  if (!Array.isArray(results) || results.length === 0) {
+    return null;
+  }
+  const valid = results.filter((r) => Number.isFinite(r?.latitude) && Number.isFinite(r?.longitude));
+  valid.sort(compareGeoCandidates);
+  return formatGeoResult(valid[0]);
 }
 
 /**
@@ -489,7 +502,7 @@ function scoreCpcbRecord(rec, lat, lon, cityToken) {
 /**
  * Validate an external attribution URL as strict HTTPS, falling back safely otherwise.
  * @param {unknown} rawUrl
- * @param {string} fallback
+ * @param {string} [fallback]
  * @returns {string}
  */
 function sanitizeHttpsUrl(rawUrl, fallback = 'https://waqi.info') {
@@ -558,363 +571,452 @@ function parseWaqiPayload(json) {
 }
 
 /**
+ * Fetch and parse Open-Meteo geocoding results with built-in Indian city fallback on transient errors.
+ * @param {{
+ *   cache: ReturnType<typeof createTtlCache>,
+ *   fetchImpl: typeof globalThis.fetch,
+ *   envSecrets: readonly string[],
+ *   cityName: string,
+ *   normalized: string,
+ *   geoKey: string
+ * }} ctx
+ * @returns {Promise<{ city: string, lat: number, lon: number } | null>}
+ */
+async function fetchGeocodeEntry({ cache, fetchImpl, envSecrets, cityName, normalized, geoKey }) {
+  const params = new URLSearchParams({ name: cityName, count: '8', language: 'en', format: 'json' });
+  try {
+    const res = await safeFetch(`https://geocoding-api.open-meteo.com/v1/search?${params}`, {
+      timeoutMs: 3500,
+      fetchImpl,
+      secrets: envSecrets
+    });
+    if (res.ok) {
+      const picked = pickBestGeoResult(await res.json().then((j) => j?.results));
+      if (picked) {
+        cache.set(geoKey, picked, GEO_TTL_MS);
+        return picked;
+      }
+      return KNOWN_INDIAN_CITIES[normalized] ?? null;
+    }
+    console.warn(`Open-Meteo geocoding returned HTTP ${res.status} for "${cityName}"`);
+  } catch (err) {
+    console.warn('Open-Meteo geocoding failed:', err instanceof Error ? err.message : String(err));
+  }
+
+  const known = KNOWN_INDIAN_CITIES[normalized];
+  if (known) {
+    return known;
+  }
+  const err = new Error('Geocoding service temporarily unavailable');
+  err.statusCode = 503;
+  err.code = 'GEOCODER_UNAVAILABLE';
+  throw err;
+}
+
+/**
+ * Resolve city coordinates via cache, coalesced geocoding, and known-city fallback.
+ * @param {{
+ *   cache: ReturnType<typeof createTtlCache>,
+ *   coalescer: ReturnType<typeof createRequestCoalescer>,
+ *   fetchImpl: typeof globalThis.fetch,
+ *   envSecrets: readonly string[],
+ *   cityName: string
+ * }} ctx
+ * @returns {Promise<{ city: string, lat: number, lon: number } | null>}
+ */
+function geocodeCity({ cache, coalescer, fetchImpl, envSecrets, cityName }) {
+  const normalized = cityName.trim().toLowerCase();
+  const geoKey = `geo:${normalized}`;
+  const cached = cache.get(geoKey);
+  if (cached) {
+    return Promise.resolve(cached);
+  }
+  return coalescer.run(geoKey, () =>
+    fetchGeocodeEntry({ cache, fetchImpl, envSecrets, cityName, normalized, geoKey })
+  );
+}
+
+/**
+ * Fetch Tier 0 Open-Meteo Air Quality & Weather forecast series.
+ * @param {{
+ *   fetchImpl: typeof globalThis.fetch,
+ *   envSecrets: readonly string[],
+ *   lat: number,
+ *   lon: number,
+ *   epochMs: number
+ * }} ctx
+ * @returns {Promise<{ hourly48h: Record<string, unknown>[], yesterday: { peakPm25: number, naqi: number } | null }>}
+ */
+async function fetchTier0({ fetchImpl, envSecrets, lat, lon, epochMs }) {
+  const base = { latitude: String(lat), longitude: String(lon), past_days: '1', forecast_days: '3', timezone: 'Asia/Kolkata' };
+  const aqParams = new URLSearchParams({ ...base, hourly: 'pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone' });
+  const wxParams = new URLSearchParams({ ...base, hourly: 'boundary_layer_height,wind_speed_10m,relative_humidity_2m' });
+
+  const [aqRes, wxRes] = await Promise.allSettled([
+    safeFetch(`https://air-quality-api.open-meteo.com/v1/air-quality?${aqParams}`, { timeoutMs: 3500, fetchImpl, secrets: envSecrets }),
+    safeFetch(`https://api.open-meteo.com/v1/forecast?${wxParams}`, { timeoutMs: 3500, fetchImpl, secrets: envSecrets })
+  ]);
+
+  if (aqRes.status !== 'fulfilled' || !aqRes.value.ok) {
+    throw new Error('Open-Meteo Tier 0 Air Quality unavailable');
+  }
+  const aqJson = await aqRes.value.json();
+  const wxJson = wxRes.status === 'fulfilled' && wxRes.value.ok ? await wxRes.value.json() : null;
+  if (!wxJson) {
+    console.warn('Open-Meteo weather telemetry unavailable; using default PBL/wind fallbacks');
+  }
+  return mergeOpenMeteoSeries(aqJson, wxJson, epochMs);
+}
+
+/**
+ * Fetch optional WAQI nearest-station observation.
+ * @param {{ fetchImpl: typeof globalThis.fetch, env: Record<string, string | undefined>, envSecrets: readonly string[], lat: number, lon: number }} ctx
+ * @returns {Promise<{ pm25UgM3: number, stationName: string, attributions: { name: string, url: string }[] } | null>}
+ */
+async function fetchWaqi({ fetchImpl, env, envSecrets, lat, lon }) {
+  const token = (env.WAQI_API_KEY ?? '').trim();
+  if (!token) {
+    return null;
+  }
+  const url = `https://api.waqi.info/feed/geo:${Number(lat.toFixed(4))};${Number(lon.toFixed(4))}/?token=${encodeURIComponent(token)}`;
+  const res = await safeFetch(url, { timeoutMs: 2000, fetchImpl, secrets: envSecrets });
+  return res.ok ? parseWaqiPayload(await res.json()) : null;
+}
+
+/**
+ * Fetch optional CPCB data.gov.in nearest-station observation.
+ * @param {{ fetchImpl: typeof globalThis.fetch, env: Record<string, string | undefined>, envSecrets: readonly string[], lat: number, lon: number, cityName: string, filterCity: string | null }} ctx
+ * @returns {Promise<{ pm25UgM3: number, stationName: string } | null>}
+ */
+async function fetchCpcb({ fetchImpl, env, envSecrets, lat, lon, cityName, filterCity }) {
+  const key = (env.DATA_GOV_IN_API_KEY ?? '').trim();
+  if (!key) {
+    return null;
+  }
+  const params = new URLSearchParams({ 'api-key': key, format: 'json', limit: '250', 'filters[pollutant_id]': 'PM2.5' });
+  if (filterCity) {
+    params.set('filters[city]', filterCity);
+  }
+  const url = `https://api.data.gov.in/resource/3b01bcb8-0b14-4abf-b6f2-c1bfd384ba69?${params}`;
+  const res = await safeFetch(url, { timeoutMs: 2000, fetchImpl, secrets: envSecrets });
+  return res.ok ? extractNearestCpcbPm25((await res.json())?.records, lat, lon, cityName) : null;
+}
+
+/**
+ * Fetch optional NASA FIRMS VIIRS IGP stubble-fire alert.
+ * @param {{ fetchImpl: typeof globalThis.fetch, cache: ReturnType<typeof createTtlCache>, env: Record<string, string | undefined>, envSecrets: readonly string[], lat: number, lon: number }} ctx
+ * @returns {Promise<{ active: boolean, fireCount: number, region: string, messageEn: string | null, messageHi: string | null }>}
+ */
+async function fetchFirms({ fetchImpl, cache, env, envSecrets, lat, lon }) {
+  const mapKey = (env.NASA_FIRMS_MAP_KEY ?? '').trim();
+  if (!mapKey || !isInIgpAirshed(lat, lon)) {
+    return { ...EMPTY_FIRE_ALERT };
+  }
+  const cached = cache.get('firms:igp');
+  if (cached) {
+    return cached;
+  }
+  const url = `https://firms.modaps.eosdis.nasa.gov/api/area/csv/${encodeURIComponent(mapKey)}/VIIRS_SNPP_NRT/73.5,27.5,80.5,32.5/1`;
+  const res = await safeFetch(url, { timeoutMs: 2000, fetchImpl, secrets: envSecrets });
+  if (!res.ok) {
+    return { ...EMPTY_FIRE_ALERT };
+  }
+  const parsed = parseFirmsCsv(await res.text());
+  cache.set('firms:igp', parsed, FIRMS_TTL_MS);
+  return parsed;
+}
+
+/**
+ * Guard an optional tier promise with error logging and a 2000ms deadline.
+ * @template T
+ * @param {string} label
+ * @param {Promise<T>} promise
+ * @param {T} fallbackValue
+ * @returns {Promise<T>}
+ */
+async function runOptionalTier(label, promise, fallbackValue) {
+  const guarded = promise.catch((err) => {
+    console.warn(`Optional ${label} tier failed:`, err instanceof Error ? err.message : String(err));
+    return fallbackValue;
+  });
+  const result = await withDeadline(guarded, 2000);
+  return result ?? fallbackValue;
+}
+
+/**
+ * Fetch optional Tier 1/2 providers (WAQI, CPCB, FIRMS) in parallel with hard 2s cutoffs.
+ * @param {{
+ *   fetchImpl: typeof globalThis.fetch,
+ *   cache: ReturnType<typeof createTtlCache>,
+ *   env: Record<string, string | undefined>,
+ *   envSecrets: readonly string[],
+ *   lat: number,
+ *   lon: number,
+ *   cityName: string,
+ *   filterCity: string | null
+ * }} ctx
+ * @returns {Promise<{ waqi: unknown, cpcb: unknown, fireAlert: Record<string, unknown> }>}
+ */
+async function fetchOptionalTiers(ctx) {
+  const [waqi, cpcb, fireAlert] = await Promise.all([
+    runOptionalTier('WAQI', fetchWaqi(ctx), null),
+    runOptionalTier('CPCB', fetchCpcb(ctx), null),
+    runOptionalTier('FIRMS', fetchFirms(ctx), { ...EMPTY_FIRE_ALERT })
+  ]);
+  return { waqi, cpcb, fireAlert };
+}
+
+/**
+ * Select hourly or clock-anchored series args for snapshot construction.
+ * @param {Record<string, unknown>} payload
+ * @param {number} epochMs
+ * @returns {Record<string, unknown>}
+ */
+function buildSnapshotSeriesArgs(payload, epochMs) {
+  if (payload.hourly48h) {
+    return { hourly48h: payload.hourly48h };
+  }
+  if (payload.hourly24h) {
+    return { hourly24h: payload.hourly24h };
+  }
+  return { currentHourIst: getCurrentIstHour(epochMs) };
+}
+
+/**
+ * Assemble normalized API response payload from cached/live payload and query calibration.
+ * @param {Record<string, unknown>} payload
+ * @param {Record<string, unknown>} query
+ * @param {{ city?: string, lat?: number, lon?: number } | undefined} target
+ * @param {number} epochMs
+ * @returns {Record<string, unknown>}
+ */
+function assembleResponse(payload, query, target, epochMs) {
+  const hasUserCal = query.calibratedPm25 !== undefined || query.calibratedAqi !== undefined;
+  const snapshot = buildAirQualitySnapshot({
+    city: target?.city ?? payload.city,
+    lat: target?.lat ?? payload.lat,
+    lon: target?.lon ?? payload.lon,
+    presetId: payload.presetId,
+    source: payload.source,
+    ...buildSnapshotSeriesArgs(payload, epochMs),
+    yesterday: query.yesterday ?? payload.yesterday ?? null,
+    ...(hasUserCal
+      ? { calibratedPm25: query.calibratedPm25, calibratedAqi: query.calibratedAqi, calibrationSource: 'user-calibrated' }
+      : payload.stationCal)
+  });
+
+  const windows = enrichWindows(snapshot);
+  return {
+    location: snapshot.location,
+    sourceTier: payload.sourceTier,
+    attribution: payload.attribution,
+    fetchedAt: payload.fetchedAt,
+    stale: payload.stale,
+    current: snapshot.current,
+    calibration: snapshot.calibration,
+    ventilationWindow: windows.ventilationWindow,
+    peakSmogWindow: windows.peakSmogWindow,
+    tomorrowWindow: snapshot.tomorrowWindow,
+    whatChangedToday: snapshot.whatChangedToday,
+    hourly24h: snapshot.hourly24h,
+    regionalContext: payload.regionalContext
+  };
+}
+
+/**
+ * Build a preset or fallback-preset payload object.
+ * @param {string} presetId
+ * @param {number} epochMs
+ * @param {Record<string, unknown>} [overrides]
+ * @returns {Record<string, unknown>}
+ */
+function buildPresetPayload(presetId, epochMs, overrides = {}) {
+  const preset = SCENARIO_PRESETS[presetId] ?? SCENARIO_PRESETS['delhi-severe'];
+  return {
+    city: overrides.city ?? preset.city,
+    lat: overrides.lat ?? preset.lat,
+    lon: overrides.lon ?? preset.lon,
+    presetId: preset.id,
+    source: overrides.source ?? 'preset',
+    sourceTier: overrides.sourceTier ?? 'preset',
+    attribution: overrides.attribution ?? [{ name: 'VayuMitra Winter Smog Preset', url: 'https://cpcb.nic.in' }],
+    fetchedAt: new Date(epochMs).toISOString(),
+    stale: Boolean(overrides.stale),
+    stationCal: {},
+    regionalContext: { stationName: null, stationPm25UgM3: null, stationSource: null, fireAlert: { ...EMPTY_FIRE_ALERT } }
+  };
+}
+
+/**
+ * Reconcile optional Tier 1/2 station metadata and attributions (CPCB prioritized over WAQI).
+ * @param {{ waqi: Record<string, unknown> | null, cpcb: Record<string, unknown> | null, fireAlert: Record<string, unknown> }} optional
+ * @returns {{ sourceTier: string, attribution: { name: string, url: string }[], stationCal: Record<string, unknown>, regionalContext: Record<string, unknown> }}
+ */
+function reconcileOptionalMeta(optional) {
+  const tierTags = ['live-open-meteo'];
+  const attribution = [{ name: 'Open-Meteo CAMS & Weather', url: 'https://open-meteo.com' }];
+  let stationCal = {};
+  let stationName = null;
+  let stationPm25UgM3 = null;
+  let stationSource = null;
+
+  if (optional.cpcb) {
+    tierTags.push('cpcb');
+    attribution.push({ name: 'CPCB / data.gov.in', url: 'https://data.gov.in' });
+    stationCal = { observedPm25: optional.cpcb.pm25UgM3, calibrationSource: 'cpcb-data-gov-in' };
+    stationName = optional.cpcb.stationName;
+    stationPm25UgM3 = optional.cpcb.pm25UgM3;
+    stationSource = 'cpcb';
+  }
+  if (optional.waqi) {
+    tierTags.push('waqi');
+    attribution.push(...optional.waqi.attributions);
+    if (!optional.cpcb) {
+      stationCal = { observedPm25: optional.waqi.pm25UgM3, calibrationSource: 'waqi-us-epa' };
+      stationName = optional.waqi.stationName;
+      stationPm25UgM3 = optional.waqi.pm25UgM3;
+      stationSource = 'waqi';
+    }
+  }
+  if (optional.fireAlert.fireCount > 0) {
+    attribution.push({ name: 'NASA FIRMS VIIRS', url: 'https://firms.modaps.eosdis.nasa.gov' });
+  }
+
+  return {
+    sourceTier: tierTags.join('+'),
+    attribution,
+    stationCal,
+    regionalContext: { stationName, stationPm25UgM3, stationSource, fireAlert: optional.fireAlert }
+  };
+}
+
+/**
+ * Resolve lat/lon target from explicit coordinate params or geocoded city name.
+ * @param {{
+ *   cache: ReturnType<typeof createTtlCache>,
+ *   coalescer: ReturnType<typeof createRequestCoalescer>,
+ *   fetchImpl: typeof globalThis.fetch,
+ *   envSecrets: readonly string[],
+ *   query: Record<string, unknown>
+ * }} ctx
+ * @returns {Promise<{ city: string, lat: number, lon: number, cpcbCity: string | null } | null>}
+ */
+async function resolveTargetCoordinates({ cache, coalescer, fetchImpl, envSecrets, query }) {
+  if (query.lat !== undefined && query.lon !== undefined) {
+    return {
+      city: query.city ?? `${query.lat.toFixed(2)}, ${query.lon.toFixed(2)}`,
+      lat: query.lat,
+      lon: query.lon,
+      cpcbCity: null
+    };
+  }
+  if (query.city) {
+    const geo = await geocodeCity({ cache, coalescer, fetchImpl, envSecrets, cityName: query.city });
+    return geo ? { ...geo, cpcbCity: geo.city.split(',')[0].trim() } : null;
+  }
+  return null;
+}
+
+/**
+ * Fetch live Tier 0 + optional tiers with coalescing, caching, and stale/preset fallback.
+ * @param {{
+ *   fetchImpl: typeof globalThis.fetch,
+ *   cache: ReturnType<typeof createTtlCache>,
+ *   coalescer: ReturnType<typeof createRequestCoalescer>,
+ *   env: Record<string, string | undefined>,
+ *   envSecrets: readonly string[],
+ *   now: () => number,
+ *   target: { city: string, lat: number, lon: number, cpcbCity: string | null },
+ *   query: Record<string, unknown>,
+ *   cacheKey: string
+ * }} ctx
+ * @returns {Promise<Record<string, unknown>>}
+ */
+async function fetchLiveWithFallback(ctx) {
+  const { fetchImpl, cache, coalescer, env, envSecrets, now, target, query, cacheKey } = ctx;
+  try {
+    const livePayload = await coalescer.run(cacheKey, async () => {
+      const [tier0, optional] = await Promise.all([
+        fetchTier0({ fetchImpl, envSecrets, lat: target.lat, lon: target.lon, epochMs: now() }),
+        fetchOptionalTiers({
+          fetchImpl, cache, env, envSecrets, lat: target.lat, lon: target.lon, cityName: target.city, filterCity: target.cpcbCity
+        })
+      ]);
+      const payload = {
+        hourly48h: tier0.hourly48h,
+        yesterday: tier0.yesterday,
+        lat: target.lat,
+        lon: target.lon,
+        presetId: null,
+        source: 'open-meteo',
+        fetchedAt: new Date(now()).toISOString(),
+        stale: false,
+        ...reconcileOptionalMeta(optional)
+      };
+      cache.set(`stale:${cacheKey}`, payload, STALE_TTL_MS);
+      cache.set(cacheKey, payload, FRESH_TTL_MS);
+      return payload;
+    });
+    return assembleResponse(livePayload, query, target, now());
+  } catch (err) {
+    console.warn('Live AQI fetch failed; degrading to stale/preset fallback:', err instanceof Error ? err.message : String(err));
+    const stalePayload = cache.get(`stale:${cacheKey}`);
+    if (stalePayload) {
+      return assembleResponse({ ...stalePayload, stale: true }, query, target, now());
+    }
+    const presetPayload = buildPresetPayload(pickClosestPresetId(target.lat, target.lon), now(), {
+      city: target.city,
+      lat: target.lat,
+      lon: target.lon,
+      source: 'fallback-preset',
+      sourceTier: 'fallback-preset',
+      stale: true
+    });
+    return assembleResponse(presetPayload, query, target, now());
+  }
+}
+
+/**
  * Create the Air Quality Service with Tier 0 live fetches, parallel optional Tier 1/2 upgrades,
- * caching, and resilient stale/preset fallbacks.
+ * caching, request coalescing, and resilient stale/preset fallbacks.
  * @param {{
  *   fetchImpl?: typeof globalThis.fetch,
  *   cache?: ReturnType<typeof createTtlCache>,
  *   env?: Record<string, string | undefined>,
  *   now?: () => number
  * }} [deps]
+ * @returns {{ getAirQuality: (query?: Record<string, unknown>) => Promise<Record<string, unknown>> }}
  */
 export function createAirQualityService(deps = {}) {
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
   const cache = deps.cache ?? createTtlCache();
+  const coalescer = createRequestCoalescer();
   const env = deps.env ?? process.env;
   const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
   const envSecrets = [env.WAQI_API_KEY, env.DATA_GOV_IN_API_KEY, env.NASA_FIRMS_MAP_KEY].filter(Boolean);
-  const inFlight = new Map();
 
-  function runCoalesced(key, fn) {
-    const existing = inFlight.get(key);
-    if (existing) {
-      return existing;
-    }
-    const promise = fn().finally(() => {
-      inFlight.delete(key);
-    });
-    inFlight.set(key, promise);
-    return promise;
-  }
-
-  async function geocodeCity(cityName) {
-    const normalized = cityName.trim().toLowerCase();
-    const geoKey = `geo:${normalized}`;
-    const cached = cache.get(geoKey);
-    if (cached) {
-      return cached;
-    }
-
-    return runCoalesced(geoKey, async () => {
-      const params = new URLSearchParams({ name: cityName, count: '8', language: 'en', format: 'json' });
-      try {
-        const res = await safeFetch(`https://geocoding-api.open-meteo.com/v1/search?${params}`, {
-          timeoutMs: 3500,
-          fetchImpl,
-          secrets: envSecrets
-        });
-        if (res.ok) {
-          const picked = pickBestGeoResult(await res.json().then((j) => j?.results));
-          if (picked) {
-            cache.set(geoKey, picked, GEO_TTL_MS);
-          }
-          return picked;
-        }
-      } catch {
-        // Fallback to built-in Indian city table if geocoding fails or is offline
-      }
-
-      return KNOWN_INDIAN_CITIES[normalized] ?? null;
-    });
-  }
-
-  async function fetchTier0(lat, lon) {
-    const aqParams = new URLSearchParams({
-      latitude: String(lat),
-      longitude: String(lon),
-      past_days: '1',
-      forecast_days: '3',
-      timezone: 'Asia/Kolkata',
-      hourly: 'pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone'
-    });
-    const wxParams = new URLSearchParams({
-      latitude: String(lat),
-      longitude: String(lon),
-      past_days: '1',
-      forecast_days: '3',
-      timezone: 'Asia/Kolkata',
-      hourly: 'boundary_layer_height,wind_speed_10m,relative_humidity_2m'
-    });
-
-    const [aqRes, wxRes] = await Promise.allSettled([
-      safeFetch(`https://air-quality-api.open-meteo.com/v1/air-quality?${aqParams}`, {
-        timeoutMs: 3500,
-        fetchImpl,
-        secrets: envSecrets
-      }),
-      safeFetch(`https://api.open-meteo.com/v1/forecast?${wxParams}`, {
-        timeoutMs: 3500,
-        fetchImpl,
-        secrets: envSecrets
-      })
-    ]);
-
-    if (aqRes.status !== 'fulfilled' || !aqRes.value.ok) {
-      throw new Error('Open-Meteo Tier 0 Air Quality unavailable');
-    }
-    const aqJson = await aqRes.value.json();
-    const wxJson = wxRes.status === 'fulfilled' && wxRes.value.ok ? await wxRes.value.json() : null;
-    return mergeOpenMeteoSeries(aqJson, wxJson, now());
-  }
-
-  async function fetchWaqi(lat, lon) {
-    const token = (env.WAQI_API_KEY ?? '').trim();
-    if (!token) {
-      return null;
-    }
-    const url = `https://api.waqi.info/feed/geo:${Number(lat.toFixed(4))};${Number(lon.toFixed(4))}/?token=${encodeURIComponent(token)}`;
-    const res = await safeFetch(url, { timeoutMs: 2000, fetchImpl, secrets: envSecrets });
-    return res.ok ? parseWaqiPayload(await res.json()) : null;
-  }
-
-  async function fetchCpcb(lat, lon, cityName, filterCity) {
-    const key = (env.DATA_GOV_IN_API_KEY ?? '').trim();
-    if (!key) {
-      return null;
-    }
-    const params = new URLSearchParams({
-      'api-key': key,
-      format: 'json',
-      limit: '250',
-      'filters[pollutant_id]': 'PM2.5'
-    });
-    if (filterCity) {
-      params.set('filters[city]', filterCity);
-    }
-    const url = `https://api.data.gov.in/resource/3b01bcb8-0b14-4abf-b6f2-c1bfd384ba69?${params}`;
-    const res = await safeFetch(url, { timeoutMs: 2000, fetchImpl, secrets: envSecrets });
-    if (!res.ok) {
-      return null;
-    }
-    const json = await res.json();
-    return extractNearestCpcbPm25(json?.records, lat, lon, cityName);
-  }
-
-  async function fetchFirms(lat, lon) {
-    const mapKey = (env.NASA_FIRMS_MAP_KEY ?? '').trim();
-    if (!mapKey || !isInIgpAirshed(lat, lon)) {
-      return { ...EMPTY_FIRE_ALERT };
-    }
-    const cached = cache.get('firms:igp');
-    if (cached) {
-      return cached;
-    }
-    const url = `https://firms.modaps.eosdis.nasa.gov/api/area/csv/${encodeURIComponent(mapKey)}/VIIRS_SNPP_NRT/73.5,27.5,80.5,32.5/1`;
-    const res = await safeFetch(url, { timeoutMs: 2000, fetchImpl, secrets: envSecrets });
-    if (!res.ok) {
-      return { ...EMPTY_FIRE_ALERT };
-    }
-    const parsed = parseFirmsCsv(await res.text());
-    cache.set('firms:igp', parsed, FIRMS_TTL_MS);
-    return parsed;
-  }
-
-  async function fetchOptionalTiers(lat, lon, cityName, filterCity) {
-    const settled = await Promise.allSettled([
-      withDeadline(fetchWaqi(lat, lon).catch(() => null), 2000),
-      withDeadline(fetchCpcb(lat, lon, cityName, filterCity).catch(() => null), 2000),
-      withDeadline(fetchFirms(lat, lon).catch(() => ({ ...EMPTY_FIRE_ALERT })), 2000)
-    ]);
-
-    return {
-      waqi: settled[0].status === 'fulfilled' ? settled[0].value : null,
-      cpcb: settled[1].status === 'fulfilled' ? settled[1].value : null,
-      fireAlert: (settled[2].status === 'fulfilled' && settled[2].value) || { ...EMPTY_FIRE_ALERT }
-    };
-  }
-
-  function buildSnapshotSeriesArgs(payload, epochMs) {
-    if (payload.hourly48h) {
-      return { hourly48h: payload.hourly48h };
-    }
-    if (payload.hourly24h) {
-      return { hourly24h: payload.hourly24h };
-    }
-    return { currentHourIst: getCurrentIstHour(epochMs) };
-  }
-
-  function assembleResponse(payload, query, target) {
-    const hasUserCal = query.calibratedPm25 !== undefined || query.calibratedAqi !== undefined;
-    const snapshot = buildAirQualitySnapshot({
-      city: target?.city ?? payload.city,
-      lat: target?.lat ?? payload.lat,
-      lon: target?.lon ?? payload.lon,
-      presetId: payload.presetId,
-      source: payload.source,
-      ...buildSnapshotSeriesArgs(payload, now()),
-      yesterday: query.yesterday ?? payload.yesterday ?? null,
-      ...(hasUserCal
-        ? {
-            calibratedPm25: query.calibratedPm25,
-            calibratedAqi: query.calibratedAqi,
-            calibrationSource: 'user-calibrated'
-          }
-        : payload.stationCal)
-    });
-
-    const windows = enrichWindows(snapshot);
-    return {
-      location: snapshot.location,
-      sourceTier: payload.sourceTier,
-      attribution: payload.attribution,
-      fetchedAt: payload.fetchedAt,
-      stale: payload.stale,
-      current: snapshot.current,
-      calibration: snapshot.calibration,
-      ventilationWindow: windows.ventilationWindow,
-      peakSmogWindow: windows.peakSmogWindow,
-      tomorrowWindow: snapshot.tomorrowWindow,
-      whatChangedToday: snapshot.whatChangedToday,
-      hourly24h: snapshot.hourly24h,
-      regionalContext: payload.regionalContext
-    };
-  }
-
-  function buildPresetPayload(presetId, overrides = {}) {
-    const preset = SCENARIO_PRESETS[presetId] ?? SCENARIO_PRESETS['delhi-severe'];
-    return {
-      city: overrides.city ?? preset.city,
-      lat: overrides.lat ?? preset.lat,
-      lon: overrides.lon ?? preset.lon,
-      presetId: preset.id,
-      source: overrides.source ?? 'preset',
-      sourceTier: overrides.sourceTier ?? 'preset',
-      attribution: overrides.attribution ?? [{ name: 'VayuMitra Winter Smog Preset', url: 'https://cpcb.nic.in' }],
-      fetchedAt: new Date(now()).toISOString(),
-      stale: Boolean(overrides.stale),
-      stationCal: {},
-      regionalContext: { stationName: null, stationPm25UgM3: null, stationSource: null, fireAlert: { ...EMPTY_FIRE_ALERT } }
-    };
-  }
-
-  function reconcileOptionalMeta(optional) {
-    const tierTags = ['live-open-meteo'];
-    const attribution = [{ name: 'Open-Meteo CAMS & Weather', url: 'https://open-meteo.com' }];
-    let stationCal = {};
-    let stationName = null;
-    let stationPm25UgM3 = null;
-    let stationSource = null;
-
-    if (optional.cpcb) {
-      tierTags.push('cpcb');
-      attribution.push({ name: 'CPCB / data.gov.in', url: 'https://data.gov.in' });
-      stationCal = { observedPm25: optional.cpcb.pm25UgM3, calibrationSource: 'cpcb-data-gov-in' };
-      stationName = optional.cpcb.stationName;
-      stationPm25UgM3 = optional.cpcb.pm25UgM3;
-      stationSource = 'cpcb';
-    }
-    if (optional.waqi) {
-      tierTags.push('waqi');
-      attribution.push(...optional.waqi.attributions);
-      if (!optional.cpcb) {
-        stationCal = { observedPm25: optional.waqi.pm25UgM3, calibrationSource: 'waqi-us-epa' };
-        stationName = optional.waqi.stationName;
-        stationPm25UgM3 = optional.waqi.pm25UgM3;
-        stationSource = 'waqi';
-      }
-    }
-    if (optional.fireAlert.fireCount > 0) {
-      attribution.push({ name: 'NASA FIRMS VIIRS', url: 'https://firms.modaps.eosdis.nasa.gov' });
-    }
-
-    return {
-      sourceTier: tierTags.join('+'),
-      attribution,
-      stationCal,
-      regionalContext: {
-        stationName,
-        stationPm25UgM3,
-        stationSource,
-        fireAlert: optional.fireAlert
-      }
-    };
-  }
-
-  async function resolveTargetCoordinates(query) {
-    if (query.lat !== undefined && query.lon !== undefined) {
-      return {
-        city: query.city ?? `${query.lat.toFixed(2)}, ${query.lon.toFixed(2)}`,
-        lat: query.lat,
-        lon: query.lon,
-        cpcbCity: null
-      };
-    }
-    if (query.city) {
-      const geo = await geocodeCity(query.city);
-      if (!geo) {
-        return null;
-      }
-      return {
-        ...geo,
-        cpcbCity: geo.city.split(',')[0].trim()
-      };
-    }
-    return null;
-  }
-
-  async function fetchLiveWithFallback(target, query, cacheKey) {
-    try {
-      const livePayload = await runCoalesced(cacheKey, async () => {
-        const [tier0, optional] = await Promise.all([
-          fetchTier0(target.lat, target.lon),
-          fetchOptionalTiers(target.lat, target.lon, target.city, target.cpcbCity)
-        ]);
-        // Omit request-specific city strings from coordinate cache to prevent cache poisoning
-        const payload = {
-          hourly48h: tier0.hourly48h,
-          yesterday: tier0.yesterday,
-          lat: target.lat,
-          lon: target.lon,
-          presetId: null,
-          source: 'open-meteo',
-          fetchedAt: new Date(now()).toISOString(),
-          stale: false,
-          ...reconcileOptionalMeta(optional)
-        };
-        cache.set(`stale:${cacheKey}`, payload, STALE_TTL_MS);
-        cache.set(cacheKey, payload, FRESH_TTL_MS);
-        return payload;
-      });
-      return assembleResponse(livePayload, query, target);
-    } catch {
-      const stalePayload = cache.get(`stale:${cacheKey}`);
-      if (stalePayload) {
-        return assembleResponse({ ...stalePayload, stale: true }, query, target);
-      }
-      return assembleResponse(
-        buildPresetPayload(pickClosestPresetId(target.lat, target.lon), {
-          city: target.city,
-          lat: target.lat,
-          lon: target.lon,
-          source: 'fallback-preset',
-          sourceTier: 'fallback-preset',
-          stale: true
-        }),
-        query,
-        target
-      );
-    }
-  }
-
+  /**
+   * Fetch or assemble air quality snapshot for a preset, city name, or lat/lon query.
+   * @param {Record<string, unknown>} [query]
+   * @returns {Promise<Record<string, unknown>>}
+   */
   async function getAirQuality(query = {}) {
     if (query.lat === undefined && !query.city) {
-      return assembleResponse(buildPresetPayload(query.preset ?? 'delhi-severe'), query);
+      return assembleResponse(buildPresetPayload(query.preset ?? 'delhi-severe', now()), query, undefined, now());
     }
-
-    const target = await resolveTargetCoordinates(query);
+    const target = await resolveTargetCoordinates({ cache, coalescer, fetchImpl, envSecrets, query });
     if (!target) {
       const err = new Error('City not found');
       err.statusCode = 404;
       err.code = 'CITY_NOT_FOUND';
       throw err;
     }
-
     const cpcbCityKey = target.cpcbCity ? target.cpcbCity.toLowerCase() : 'geo';
     const cacheKey = `aqi:${target.lat.toFixed(2)}:${target.lon.toFixed(2)}:${cpcbCityKey}`;
     const cachedFresh = cache.get(cacheKey);
     return cachedFresh
-      ? assembleResponse(cachedFresh, query, target)
-      : fetchLiveWithFallback(target, query, cacheKey);
+      ? assembleResponse(cachedFresh, query, target, now())
+      : fetchLiveWithFallback({ fetchImpl, cache, coalescer, env, envSecrets, now, target, query, cacheKey });
   }
 
   return { getAirQuality };

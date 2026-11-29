@@ -73,6 +73,7 @@
             <button type="submit" class="btn btn-primary" id="city-submit-btn" data-i18n="checkAirBtn">Check Air</button>
             <button type="button" class="btn btn-secondary" id="gps-locate-btn" data-i18n="useMyLocationBtn">Use My Location</button>
           </div>
+          <p id="city-error" class="field-error" role="alert" hidden></p>
           <datalist id="indian-cities-list">
             <option value="Delhi"></option>
             <option value="Noida"></option>
@@ -122,6 +123,7 @@
             <button type="submit" class="btn btn-secondary" id="apply-calibration-btn" data-i18n="applyCalBtn">Calibrate</button>
             <button type="button" class="btn btn-ghost" id="clear-calibration-btn" hidden data-i18n="resetCalBtn">Reset</button>
           </div>
+          <p id="calibration-error" class="field-error" role="alert" hidden></p>
         </form>
       </div>
 
@@ -582,7 +584,7 @@
     </div>
   </footer>
 
-  <dialog id="copilot-dialog" class="copilot-dialog" aria-labelledby="copilot-title">
+  <dialog id="copilot-dialog" class="copilot-dialog" aria-labelledby="copilot-title" aria-modal="true">
     <div class="copilot-shell">
       <div class="copilot-header">
         <div>

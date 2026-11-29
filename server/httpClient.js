@@ -17,7 +17,8 @@ const ENV_SECRET_KEYS = [
   'GEMINI_API_KEY',
   'WAQI_API_KEY',
   'DATA_GOV_IN_API_KEY',
-  'NASA_FIRMS_MAP_KEY'
+  'NASA_FIRMS_MAP_KEY',
+  'UPSTASH_REDIS_REST_TOKEN'
 ];
 
 /**
@@ -72,16 +73,17 @@ export function redactSecrets(text, extraSecrets = []) {
   );
   output = output.replace(/(\/csv\/)([^/\s'"`]+)(\/)/gi, '$1[REDACTED]$3');
   output = output.replace(
-    /((?:GEMINI_API_KEY|WAQI_API_KEY|DATA_GOV_IN_API_KEY|NASA_FIRMS_MAP_KEY|x-goog-api-key)\s*[:=]\s*)([^\s,'"`;]+)/gi,
+    /((?:GEMINI_API_KEY|WAQI_API_KEY|DATA_GOV_IN_API_KEY|NASA_FIRMS_MAP_KEY|UPSTASH_REDIS_REST_TOKEN|x-goog-api-key)\s*[:=]\s*)([^\s,'"`;]+)/gi,
     '$1[REDACTED]'
   );
+  output = output.replace(/(Authorization:\s*Bearer\s+)([^\s,'"`;]+)/gi, '$1[REDACTED]');
   output = output.replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED]');
 
   return output;
 }
 
 /**
- * Validate outbound URL against HTTPS, credential-free authority, and host allowlist.
+ * Validate outbound URL against HTTPS, credential-free authority, default port, and host allowlist.
  * @param {unknown} rawUrl
  * @returns {URL}
  */
@@ -94,6 +96,9 @@ function parseAllowedUrl(rawUrl) {
   }
   if (parsed.protocol !== 'https:') {
     throw new Error(`Blocked non-HTTPS protocol: ${parsed.protocol}`);
+  }
+  if (parsed.port !== '') {
+    throw new Error('Blocked non-standard port');
   }
   if (parsed.username || parsed.password) {
     throw new Error('Blocked URL containing embedded credentials');

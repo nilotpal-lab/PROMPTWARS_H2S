@@ -1,13 +1,13 @@
 /**
- * @fileoverview Bounded LRU/TTL in-memory cache and sliding-window rate limiter
- * with injectable monotonic/mock clock for deterministic testing.
+ * @fileoverview Bounded LRU/TTL in-memory cache, request coalescer, and sliding-window
+ * / distributed rate limiters with injectable monotonic/mock clock for deterministic testing.
  */
 
 /**
  * Resolve positive integer configuration with safe bounds.
  * @param {unknown} raw
  * @param {number} fallback
- * @param {number} min
+ * @param {number} [min]
  * @returns {number}
  */
 function resolvePositiveInt(raw, fallback, min = 1) {
@@ -23,10 +23,90 @@ function resolvePositiveInt(raw, fallback, min = 1) {
  * @param {Map<K, V>} store
  * @param {K} key
  * @param {V} entry
+ * @returns {void}
  */
 function touchEntry(store, key, entry) {
   store.delete(key);
   store.set(key, entry);
+}
+
+/**
+ * Evict the oldest insertion-order entry from a Map when it has reached `maxEntries`.
+ * @template K, V
+ * @param {Map<K, V>} map
+ * @param {number} maxEntries
+ * @returns {void}
+ */
+function evictOldestIfFull(map, maxEntries) {
+  if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+}
+
+/**
+ * Create an in-flight async request coalescer keyed by string to deduplicate
+ * concurrent identical upstream or model invocations.
+ * @returns {{
+ *   run: <T>(key: string, fn: () => Promise<T>) => Promise<T>,
+ *   readonly size: number
+ * }}
+ */
+export function createRequestCoalescer() {
+  const inFlight = new Map();
+
+  /**
+   * Run `fn` for `key` or return the existing in-flight promise for that key.
+   * @template T
+   * @param {string} key
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  function run(key, fn) {
+    const existing = inFlight.get(key);
+    if (existing) {
+      return existing;
+    }
+    let promise;
+    try {
+      promise = Promise.resolve(fn()).finally(() => {
+        inFlight.delete(key);
+      });
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    inFlight.set(key, promise);
+    return promise;
+  }
+
+  return {
+    run,
+    get size() {
+      return inFlight.size;
+    }
+  };
+}
+
+/**
+ * Read a cache entry if present and unexpired, deleting expired entries lazily.
+ * @template V
+ * @param {Map<string, { value: V, expiresAt: number }>} store
+ * @param {string} key
+ * @param {() => number} now
+ * @returns {{ value: V, expiresAt: number } | undefined}
+ */
+function readValidEntry(store, key, now) {
+  const entry = store.get(key);
+  if (!entry) {
+    return undefined;
+  }
+  if (now() >= entry.expiresAt) {
+    store.delete(key);
+    return undefined;
+  }
+  return entry;
 }
 
 /**
@@ -47,19 +127,27 @@ export function createTtlCache(options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const store = new Map();
 
+  /**
+   * Retrieve a non-expired entry and refresh its LRU position.
+   * @param {string} key
+   * @returns {unknown}
+   */
   function get(key) {
-    const entry = store.get(key);
+    const entry = readValidEntry(store, key, now);
     if (!entry) {
-      return undefined;
-    }
-    if (now() >= entry.expiresAt) {
-      store.delete(key);
       return undefined;
     }
     touchEntry(store, key, entry);
     return entry.value;
   }
 
+  /**
+   * Insert or update an entry with TTL in milliseconds, evicting LRU if at capacity.
+   * @param {string} key
+   * @param {unknown} value
+   * @param {number} [ttlMs]
+   * @returns {boolean}
+   */
   function set(key, value, ttlMs = 300_000) {
     if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0) {
       store.delete(key);
@@ -67,32 +155,17 @@ export function createTtlCache(options = {}) {
     }
     if (store.has(key)) {
       store.delete(key);
-    } else if (store.size >= maxEntries) {
-      const oldestKey = store.keys().next().value;
-      if (oldestKey !== undefined) {
-        store.delete(oldestKey);
-      }
+    } else {
+      evictOldestIfFull(store, maxEntries);
     }
     store.set(key, { value, expiresAt: now() + ttlMs });
-    return true;
-  }
-
-  function has(key) {
-    const entry = store.get(key);
-    if (!entry) {
-      return false;
-    }
-    if (now() >= entry.expiresAt) {
-      store.delete(key);
-      return false;
-    }
     return true;
   }
 
   return {
     get,
     set,
-    has,
+    has: (key) => Boolean(readValidEntry(store, key, now)),
     delete: (key) => store.delete(key),
     clear: () => store.clear(),
     get size() {
@@ -102,6 +175,20 @@ export function createTtlCache(options = {}) {
       return maxEntries;
     }
   };
+}
+
+/**
+ * Drop expired sliding-window timestamps at or before `cutoff`.
+ * @param {readonly number[]} stamps
+ * @param {number} cutoff
+ * @returns {number[]}
+ */
+function pruneStamps(stamps, cutoff) {
+  let firstValid = 0;
+  while (firstValid < stamps.length && stamps[firstValid] <= cutoff) {
+    firstValid += 1;
+  }
+  return firstValid > 0 ? stamps.slice(firstValid) : [...stamps];
 }
 
 /**
@@ -131,32 +218,20 @@ export function createSlidingRateLimiter(options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const buckets = new Map();
 
-  function evictIfFull(key) {
-    if (buckets.has(key)) {
-      buckets.delete(key);
-      return;
-    }
-    if (buckets.size >= maxEntries) {
-      const oldestKey = buckets.keys().next().value;
-      if (oldestKey !== undefined) {
-        buckets.delete(oldestKey);
-      }
-    }
-  }
-
-  function pruneStamps(stamps, cutoff) {
-    let firstValid = 0;
-    while (firstValid < stamps.length && stamps[firstValid] <= cutoff) {
-      firstValid += 1;
-    }
-    return firstValid > 0 ? stamps.slice(firstValid) : stamps;
-  }
-
+  /**
+   * Consume one rate-limit token for `rawKey`.
+   * @param {string} rawKey
+   * @returns {{ allowed: boolean, remaining: number, limit: number, retryAfterSec: number, resetAt: number }}
+   */
   function consume(rawKey) {
     const key = String(rawKey || 'anonymous');
     const currentMs = now();
     const active = pruneStamps(buckets.get(key) ?? [], currentMs - windowMs);
-    evictIfFull(key);
+    if (buckets.has(key)) {
+      buckets.delete(key);
+    } else {
+      evictOldestIfFull(buckets, maxEntries);
+    }
 
     if (active.length >= maxRequests) {
       buckets.set(key, active);
@@ -193,7 +268,7 @@ export function createSlidingRateLimiter(options = {}) {
 
 /**
  * Validate Upstash REST base URL (HTTPS required, or localhost/127.0.0.1 for local tests).
- * @param {string} rawUrl
+ * @param {string | undefined} rawUrl
  * @returns {string | null}
  */
 function normalizeRedisBaseUrl(rawUrl) {
@@ -260,6 +335,17 @@ async function incrementUpstashBucket(cfg) {
  *   fetchImpl?: typeof globalThis.fetch,
  *   now?: () => number
  * }} [options]
+ * @returns {{
+ *   consume: (rawKey: string) => Promise<{
+ *     allowed: boolean,
+ *     remaining: number,
+ *     limit: number,
+ *     retryAfterSec: number,
+ *     resetAt: number
+ *   }>,
+ *   clear: () => void,
+ *   readonly size: number
+ * }}
  */
 export function createDistributedRateLimiter(options = {}) {
   const windowMs = resolvePositiveInt(options.windowMs, 60_000);
@@ -272,6 +358,11 @@ export function createDistributedRateLimiter(options = {}) {
   const token = String(options.redisToken ?? '').trim();
   const configured = Boolean(baseUrl && token && typeof fetchImpl === 'function');
 
+  /**
+   * Consume one rate-limit token via Upstash REST, falling back to local sliding limiter on failure.
+   * @param {string} rawKey
+   * @returns {Promise<{ allowed: boolean, remaining: number, limit: number, retryAfterSec: number, resetAt: number }>}
+   */
   async function consume(rawKey) {
     const key = String(rawKey || 'anonymous');
     if (!configured) {
@@ -292,7 +383,11 @@ export function createDistributedRateLimiter(options = {}) {
         retryAfterSec: allowed ? 0 : Math.max(1, Math.ceil((resetAt - currentMs) / 1000)),
         resetAt
       };
-    } catch {
+    } catch (err) {
+      console.warn(
+        'Upstash distributed rate limiter failed; falling back to local limiter:',
+        err instanceof Error ? err.message : String(err)
+      );
       return fallbackLimiter.consume(key);
     }
   }

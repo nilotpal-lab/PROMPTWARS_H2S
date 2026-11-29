@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import {
   generateDeterministicPlan,
   generateFallbackChatReply,
+  buildWhatsappBrief,
+  buildHeadline,
+  buildMedicalRedFlag,
+  buildThreeAnchorRoutine,
   SAFETY_LIMITS
 } from '../lib/recommender.js';
 import { buildAirQualitySnapshot } from '../lib/aqi.js';
@@ -197,5 +201,87 @@ describe('lib/recommender.js — Bilingual Plan, Safety Guardrails & Chat Fallba
       lang: 'en'
     });
     assert.match(infantReply.reply, /NEVER put any mask on an infant/i);
+  });
+
+  it('covers buildWhatsappBrief fallback, avoid/non-high anchors, red-flag EN/HI states, and all EN chat topics', () => {
+    const cleanSnap = buildAirQualitySnapshot({ presetId: 'coastal-moderate', currentHourIst: 14 });
+    const briefEn = buildWhatsappBrief(cleanSnap, { communityMultipliers: [] }, false);
+    assert.match(briefEn, /0 g PM2\.5\/wk/);
+    const briefHi = buildWhatsappBrief(cleanSnap, {}, true);
+    assert.match(briefHi, /0 kg CO2e/);
+
+    const headlineNoGrap = buildHeadline(cleanSnap, {}, false);
+    assert.match(headlineNoGrap, /cuts daily inhaled PM2\.5 by 0%/);
+    assert.doesNotMatch(headlineNoGrap, /Stage/);
+
+    const avoidSnap = {
+      ...cleanSnap,
+      current: { ...cleanSnap.current, inversionRisk: 'Low' },
+      ventilationWindow: { label: '13:00–15:00 IST', avgPm25: 260, confidence: 'avoid' }
+    };
+    const avoidRoutineEn = buildThreeAnchorRoutine(avoidSnap, ['commuter'], false);
+    assert.equal(avoidRoutineEn[0].status, 'caution');
+    assert.match(avoidRoutineEn[1].title, /High-Smog Brief Flush/);
+    const avoidRoutineHi = buildThreeAnchorRoutine({}, ['infant'], true);
+    assert.equal(avoidRoutineHi[0].status, 'caution');
+    assert.equal(avoidRoutineHi[1].status, 'brief_only');
+
+    assert.equal(buildMedicalRedFlag(80, ['commuter'], true).severity, 'none');
+    assert.equal(buildMedicalRedFlag(350, ['commuter'], true).severity, 'elevated');
+    assert.equal(buildMedicalRedFlag(450, ['asthmatic'], true).severity, 'critical');
+
+    const defaultPlan = generateDeterministicPlan();
+    assert.equal(defaultPlan.lang, 'en');
+    const nullPlan = generateDeterministicPlan(null);
+    assert.equal(nullPlan.lang, 'en');
+
+    const defaultChat = generateFallbackChatReply();
+    assert.equal(defaultChat.source, 'fallback');
+
+    const severeSnap = buildAirQualitySnapshot({ presetId: 'delhi-severe' });
+    const topicsEn = [
+      ['Can a 10 year old school child wear an N95 mask?', /Children over 2 years/],
+      ['Should I build a DIY Corsi-Rosenthal purifier with HEPA?', /Corsi-Rosenthal cube/],
+      ['Does tadka cooking or agarbatti coil make indoor air worse?', /High-heat tadka/],
+      ['What should asthma or cardiac patients keep ready?', /reliever/i],
+      ['How much does switching commute or RWA action save?', /500 homes/],
+      ['Give me a general summary for today', /Best daytime flush slot/]
+    ];
+    for (const [message, pattern] of topicsEn) {
+      const res = generateFallbackChatReply({ message, snapshot: severeSnap, lang: 'en' });
+      assert.match(res.reply, pattern);
+    }
+
+    const fallbackMetricsWindow = generateFallbackChatReply({
+      message: 'Tell me about windows',
+      snapshot: {
+        ...severeSnap,
+        current: { ...severeSnap.current, inversionRisk: 'Unknown' },
+        ventilationWindow: { ...severeSnap.ventilationWindow, confidence: 'unknown' }
+      },
+      impact: {
+        dose: { avoidedUg: 10 },
+        indoorBox: { cInUgM3: 50 },
+        co2eSavedKgPerWeek: 1,
+        pm25AvoidedGPerWeek: 2,
+        communityMultipliers: []
+      },
+      lang: 'en'
+    });
+    assert.match(fallbackMetricsWindow.reply, /13:00–15:00 IST|14:00–16:00 IST|IST/);
+
+    const fallbackMetricsCommute = generateFallbackChatReply({
+      message: 'Tell me about commute savings',
+      snapshot: severeSnap,
+      impact: {
+        dose: { avoidedUg: 10 },
+        indoorBox: { cInUgM3: 50 },
+        co2eSavedKgPerWeek: 1,
+        pm25AvoidedGPerWeek: 2,
+        communityMultipliers: []
+      },
+      lang: 'en'
+    });
+    assert.match(fallbackMetricsCommute.reply, /500 homes = 0 g PM2\.5\/wk/);
   });
 });

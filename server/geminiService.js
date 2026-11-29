@@ -6,7 +6,7 @@
 
 import { createHash } from 'node:crypto';
 import { SAFETY_LIMITS, generateFallbackChatReply } from '../lib/recommender.js';
-import { createTtlCache } from './cache.js';
+import { createRequestCoalescer, createTtlCache } from './cache.js';
 import { redactSecrets } from './httpClient.js';
 
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
@@ -84,11 +84,11 @@ const CHAT_RESPONSE_SCHEMA = {
   }
 };
 
-const UNSAFE_HTML_REGEX = /<[a-z!/]|javascript:|onerror\s*=|onload\s*=/i;
+const UNSAFE_HTML_REGEX = /<[a-z!/]|(?:javascript|vbscript|data\s*:\s*text\/html):|\bon[a-z]+\s*=/i;
 const MARKDOWN_LINK_REGEX = /\[[^\]]+\]\(\s*(?:https?:|javascript:|data:|\/)/i;
-const SUB_CLAUSE_SPLIT_REGEX = /[,.;!?\n।]+|\b(?:and|but|while|or|also|unless|except|और|लेकिन|पर)\b/gi;
+const SUB_CLAUSE_SPLIT_REGEX = /[,.;:!?\n।]+|\b(?:and|but|while|or|also|unless|except|और|लेकिन|पर)\b/gi;
 const DOUBLE_NEGATIVE_REGEX =
-  /\b(?:not\s+hesitate|don't\s+hesitate|do\s+not\s+hesitate|don't\s+skip|do\s+not\s+skip|never\s+skip|no\s+problem|no\s+harm|no\s+issue|safe\s+to|okay\s+to|fine\s+to)\b/i;
+  /\b(?:not\s+hesitate|don't\s+hesitate|do\s+not\s+hesitate|don't\s+skip|do\s+not\s+skip|never\s+skip|no\s+problem|no\s+harm|no\s+issue|no\s+risk|safe\s+to|safe\s+for|okay\s+to|fine\s+to|not\s+(?:harmful|unsafe|dangerous|toxic)|harmless)\b/i;
 const SAFE_EN_PROHIBITION_REGEX =
   /\b(?:(?:never|do\s+not|don't|should\s+not|shouldn't|must\s+not|mustn't|cannot|can't|not\s+safe\s+to|not\s+recommended\s+to|avoid|skip)\s+(?:put(?:ting)?|place|placing|use|using|wear(?:ing)?|wash(?:ing)?|rins(?:e|ing)|launder(?:ing)?|boil(?:ing)?|soak(?:ing)?|run(?:ning)?|buy(?:ing)?|try(?:ing)?|recommend(?:ing)?|suggest(?:ing)?|advise|advising|give|giving|fit(?:ting)?|offer(?:ing)?|exercise|exercising|jog(?:ging)?|cycl(?:e|ing)|do|doing|go|going|allow(?:ing)?|let(?:ting)?|play(?:ing)?|walk(?:ing)?)|(?:(?:no|zero|avoid(?:ing)?)\s+(?:any\s+)?|without\s+(?:any\s+)?)(?:masks?|n95s?|kn95s?|respirators?|face\s+coverings?|ozone|ionizers?|plasma|outdoor\s+(?:exercise|jog|run))\b|not\s+(?:safe|recommended|advised|allowed)|mask\s+forbidden|unsafe|prohibited|forbidden|disable|stop|cancel|turn\s+off|harmful|destructive|myth|false)\b/gi;
 const SAFE_EN_PREDICATE_PROHIBITION_REGEX =
@@ -392,33 +392,251 @@ function mergeValidatedPlan(parsed, baselinePlan, naqi, secrets) {
 }
 
 /**
- * Create the Gemini Interactions service with circuit breaker, coalescing, and fallback.
- * @param {{
- *   env?: Record<string, string | undefined>,
- *   clientFactory?: (opts: { apiKey: string }) => { interactions: { create: Function } },
- *   now?: () => number
- * }} [deps]
+ * Build compact snapshot key fields used for plan coalescing and caching.
+ * @param {Record<string, unknown>} snapshot
+ * @returns {Record<string, unknown>}
  */
-export function createGeminiService(deps = {}) {
-  const env = deps.env ?? process.env;
-  const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
-  const model = resolveValidModel(env.GEMINI_MODEL);
-  const dailyCap = parseCap(env.GEMINI_DAILY_CAP, 400);
-  const rpmCap = parseCap(env.GEMINI_RPM_CAP, 20);
-  const customClientFactory = typeof deps.clientFactory === 'function' ? deps.clientFactory : null;
-  const planCache = createTtlCache({ maxEntries: 100, now });
+function buildSnapshotKeyPart(snapshot) {
+  const loc = snapshot.location || {};
+  const cur = snapshot.current || {};
+  return {
+    city: loc.city ?? null,
+    lat: loc.lat ?? null,
+    lon: loc.lon ?? null,
+    pm25: cur.pm25 ?? null,
+    naqi: cur.naqi ?? null,
+    ventilationWindow: snapshot.ventilationWindow ?? null
+  };
+}
 
-  let clientInstance = null;
+/**
+ * Build deterministic SHA-256 coalescing/cache key for plan enhancement requests.
+ * @param {Record<string, unknown>} snapshot
+ * @param {Record<string, unknown>} impact
+ * @param {Record<string, unknown>} validated
+ * @returns {string}
+ */
+function buildPlanCoalesceKey(snapshot, impact, validated) {
+  const box = impact.indoorBox || {};
+  const optFields = ['roomVolumeM3', 'outdoorHours', 'dailyKm', 'commuteDaysPerWeek', 'commuteFrom', 'commuteTo'];
+  const optional = Object.fromEntries(optFields.map((f) => [f, validated[f] ?? null]));
+  optional.roomVolumeM3 = validated.roomVolumeM3 ?? box.roomVolumeM3 ?? null;
+  const flags = ['noExhaustTadka', 'indoorIncenseOrCoil', 'dryJhaduSweeping', 'sealed24hNoFlush'].map((f) =>
+    Boolean(validated[f])
+  );
+  return sha256Hex({
+    kind: 'plan',
+    lang: validated.lang,
+    profile: validated.profile || impact.profile,
+    profiles: validated.profiles,
+    maskType: validated.maskType,
+    purifierMode: validated.purifierMode,
+    optional,
+    flags,
+    communityActions: validated.communityActions || [],
+    snapshot: buildSnapshotKeyPart(snapshot)
+  });
+}
+
+/**
+ * Build serialized JSON prompt input for Gemini plan enhancement.
+ * @param {Record<string, unknown>} snapshot
+ * @param {Record<string, unknown>} impact
+ * @param {Record<string, unknown>} baselinePlan
+ * @param {Record<string, unknown>} validated
+ * @returns {Record<string, unknown>}
+ */
+function buildPlanInputPayload(snapshot, impact, baselinePlan, validated) {
+  return {
+    lang: validated.lang,
+    city: snapshot.location.city,
+    current: snapshot.current,
+    ventilationWindow: snapshot.ventilationWindow,
+    peakSmogWindow: snapshot.peakSmogWindow,
+    whatChangedToday: snapshot.whatChangedToday,
+    impactSummary: {
+      profile: impact.profile,
+      dose: impact.dose,
+      indoorBox: impact.indoorBox,
+      co2eSavedKgPerWeek: impact.co2eSavedKgPerWeek,
+      pm25AvoidedGPerWeek: impact.pm25AvoidedGPerWeek,
+      communityMultipliers: impact.communityMultipliers
+    },
+    baselinePlan: {
+      headlinePlainEnglish: baselinePlan.headlinePlainEnglish,
+      threeAnchorRoutine: baselinePlan.threeAnchorRoutine,
+      profileGuidance: baselinePlan.profileGuidance,
+      whatsappBrief: baselinePlan.commuteAndCommunity.whatsappBrief
+    },
+    safetyLimits: SAFETY_LIMITS
+  };
+}
+
+/**
+ * Build serialized JSON prompt input for Gemini chat responses.
+ * @param {{
+ *   message: string,
+ *   history: unknown[],
+ *   lang: string,
+ *   snapshot: Record<string, unknown>,
+ *   impact: Record<string, unknown>
+ * }} args
+ * @returns {Record<string, unknown>}
+ */
+function buildChatInputPayload({ message, history, lang, snapshot, impact }) {
+  return {
+    lang,
+    message,
+    history,
+    snapshot: {
+      city: snapshot.location.city,
+      current: snapshot.current,
+      ventilationWindow: snapshot.ventilationWindow,
+      peakSmogWindow: snapshot.peakSmogWindow
+    },
+    impact: {
+      profile: impact.profile,
+      mask: impact.mask,
+      indoorBox: impact.indoorBox,
+      dose: impact.dose,
+      co2eSavedKgPerWeek: impact.co2eSavedKgPerWeek,
+      pm25AvoidedGPerWeek: impact.pm25AvoidedGPerWeek
+    },
+    safetyLimits: SAFETY_LIMITS
+  };
+}
+
+/**
+ * Build deterministic SHA-256 coalescing key for chat requests.
+ * @param {{
+ *   message: string,
+ *   history: unknown[],
+ *   lang: string,
+ *   snapshot: Record<string, unknown>,
+ *   impact: Record<string, unknown>
+ * }} args
+ * @returns {string}
+ */
+function buildChatCoalesceKey({ message, history, lang, snapshot, impact }) {
+  return sha256Hex({
+    kind: 'chat',
+    message,
+    history,
+    lang,
+    location: snapshot.location,
+    current: snapshot.current,
+    ventilationWindow: snapshot.ventilationWindow,
+    profile: impact.profile,
+    mask: impact.mask,
+    cInUgM3: impact.indoorBox?.cInUgM3 ?? null,
+    avoidedUg: impact.dose?.avoidedUg ?? null
+  });
+}
+
+/**
+ * Build deterministic fallback chat response when Gemini fails or is rejected by safety guards.
+ * @param {{ ok: boolean, reason?: string }} res
+ * @param {{
+ *   message: string,
+ *   history: unknown[],
+ *   lang: string,
+ *   snapshot: Record<string, unknown>,
+ *   impact: Record<string, unknown>,
+ *   naqi: number
+ * }} ctx
+ * @returns {Record<string, unknown>}
+ */
+function buildChatFallback(res, { message, history, lang, snapshot, impact, naqi }) {
+  const fallbackReason = res.ok ? 'safety_or_schema_rejected' : res.reason;
+  if (fallbackReason !== 'missing_api_key') {
+    console.warn('Gemini chat degrading to deterministic fallback:', fallbackReason);
+  }
+  const fallback = generateFallbackChatReply({ message, history, lang, snapshot, impact });
+  const defaultNotice = lang === 'hi' ? 'गंभीर प्रदूषण सतर्कता सक्रिय' : 'High-AQI medical red-flag active';
+  return {
+    reply: fallback.reply,
+    source: 'fallback',
+    fallbackReason,
+    groundedNaqi: naqi,
+    citedMetrics: fallback.citedMetrics,
+    ...(naqi > 300 ? { safetyNotice: defaultNotice } : {})
+  };
+}
+
+/**
+ * Validate optional safetyNotice field from Gemini chat JSON output.
+ * @param {unknown} rawNotice
+ * @param {number} naqi
+ * @param {readonly string[]} secrets
+ * @returns {{ valid: boolean, value: string | undefined }}
+ */
+function validateNoticeField(rawNotice, naqi, secrets) {
+  if (rawNotice === undefined || rawNotice === null) {
+    return { valid: true, value: undefined };
+  }
+  if (typeof rawNotice !== 'string') {
+    return { valid: false, value: undefined };
+  }
+  if (rawNotice.trim() === '') {
+    return { valid: true, value: undefined };
+  }
+  const clean = checkSafeString(rawNotice, 300, naqi, secrets);
+  return clean ? { valid: true, value: clean } : { valid: false, value: undefined };
+}
+
+/**
+ * Verify and format a Gemini chat interaction response, falling back safely on rejection.
+ * @param {{ ok: boolean, reason?: string, parsed?: Record<string, unknown> }} res
+ * @param {Record<string, unknown>} ctx
+ * @param {string} apiKey
+ * @returns {Record<string, unknown>}
+ */
+function buildChatResult(res, ctx, apiKey) {
+  if (!res.ok) {
+    return buildChatFallback(res, ctx);
+  }
+  const secrets = [apiKey];
+  const reply = checkSafeString(res.parsed?.reply, 1200, ctx.naqi, secrets);
+  const noticeCheck = validateNoticeField(res.parsed?.safetyNotice, ctx.naqi, secrets);
+  if (!reply || !noticeCheck.valid) {
+    return buildChatFallback(res, ctx);
+  }
+  return {
+    reply,
+    source: 'gemini',
+    groundedNaqi: ctx.naqi,
+    citedMetrics: ctx.citedMetrics,
+    ...(noticeCheck.value ? { safetyNotice: noticeCheck.value } : {})
+  };
+}
+
+/**
+ * Classify an interaction error into timeout or upstream_error after redacting secrets.
+ * @param {unknown} err
+ * @param {string} apiKey
+ * @returns {'timeout' | 'upstream_error'}
+ */
+function classifyErrorReason(err, apiKey) {
+  const msg = redactSecrets(err instanceof Error ? err.message : String(err), [apiKey]);
+  if (err?.name === 'AbortError' || err?.name === 'TimeoutError' || /timeout|aborted/i.test(msg)) {
+    return 'timeout';
+  }
+  return 'upstream_error';
+}
+
+/**
+ * Create daily and RPM circuit-breaker quota tracker.
+ * @param {number} dailyCap
+ * @param {number} rpmCap
+ * @param {() => number} now
+ * @returns {() => boolean}
+ */
+function createQuotaTracker(dailyCap, rpmCap, now) {
   let currentDay = '';
   let dailyCount = 0;
   let minuteStamps = [];
-  const inFlight = new Map();
 
-  function getApiKey() {
-    return String(env.GEMINI_API_KEY ?? '').trim();
-  }
-
-  function checkAndIncrementQuota() {
+  return () => {
     const t = now();
     const dayKey = new Date(t).toISOString().slice(0, 10);
     if (dayKey !== currentDay) {
@@ -432,9 +650,19 @@ export function createGeminiService(deps = {}) {
     dailyCount += 1;
     minuteStamps.push(t);
     return true;
-  }
+  };
+}
 
-  async function getClient() {
+/**
+ * Create lazy-loaded @google/genai client accessor.
+ * @param {() => string} getApiKey
+ * @param {((opts: { apiKey: string }) => { interactions: { create: Function } }) | null} customClientFactory
+ * @returns {() => Promise<{ interactions: { create: Function } } | null>}
+ */
+function createClientLoader(getApiKey, customClientFactory) {
+  let clientInstance = null;
+
+  return async () => {
     const apiKey = getApiKey();
     if (!apiKey) {
       return null;
@@ -448,255 +676,144 @@ export function createGeminiService(deps = {}) {
       }
     }
     return clientInstance;
+  };
+}
+
+/**
+ * Execute a single guarded Gemini Interactions API call and parse its JSON response.
+ * @param {{
+ *   getClient: () => Promise<{ interactions: { create: Function } } | null>,
+ *   checkAndIncrementQuota: () => boolean,
+ *   getApiKey: () => string,
+ *   model: string,
+ *   systemInstruction: string,
+ *   inputPayload: Record<string, unknown>,
+ *   schema: Record<string, unknown>
+ * }} cfg
+ * @returns {Promise<{ ok: boolean, reason?: string, parsed?: Record<string, unknown> }>}
+ */
+async function invokeGeminiInteraction(cfg) {
+  const client = await cfg.getClient();
+  if (!client) {
+    return { ok: false, reason: 'missing_api_key' };
+  }
+  if (!cfg.checkAndIncrementQuota()) {
+    return { ok: false, reason: 'quota_exceeded' };
   }
 
-  function classifyErrorReason(err) {
-    const msg = redactSecrets(err instanceof Error ? err.message : String(err), [getApiKey()]);
-    if (err?.name === 'AbortError' || err?.name === 'TimeoutError' || /timeout|aborted/i.test(msg)) {
-      return 'timeout';
-    }
-    return 'upstream_error';
-  }
-
-  async function runCoalesced(coalesceKey, fn) {
-    const existing = inFlight.get(coalesceKey);
-    if (existing) {
-      return existing;
-    }
-    const promise = fn().finally(() => {
-      inFlight.delete(coalesceKey);
-    });
-    inFlight.set(coalesceKey, promise);
-    return promise;
-  }
-
-  async function invokeInteraction(systemInstruction, inputPayload, schema) {
-    const client = await getClient();
-    if (!client) {
-      return { ok: false, reason: 'missing_api_key' };
-    }
-    if (!checkAndIncrementQuota()) {
-      return { ok: false, reason: 'quota_exceeded' };
-    }
-
-    try {
-      const interaction = await client.interactions.create(
-        {
-          model,
-          system_instruction: systemInstruction,
-          input: JSON.stringify(inputPayload),
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema
-          }
-        },
-        {
-          signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-          timeout_ms: GEMINI_TIMEOUT_MS,
-          retries: { strategy: 'none' }
-        }
-      );
-
-      const rawText = extractInteractionText(interaction);
-      if (!rawText) {
-        return { ok: false, reason: 'invalid_schema' };
-      }
-      return { ok: true, parsed: JSON.parse(rawText) };
-    } catch (err) {
-      if (err instanceof SyntaxError) {
-        return { ok: false, reason: 'invalid_schema' };
-      }
-      return { ok: false, reason: classifyErrorReason(err) };
-    }
-  }
-
-  function buildSnapshotKeyPart(snapshot) {
-    const loc = snapshot.location || {};
-    const cur = snapshot.current || {};
-    return {
-      city: loc.city ?? null,
-      lat: loc.lat ?? null,
-      lon: loc.lon ?? null,
-      pm25: cur.pm25 ?? null,
-      naqi: cur.naqi ?? null,
-      ventilationWindow: snapshot.ventilationWindow ?? null
-    };
-  }
-
-  function buildPlanCoalesceKey(snapshot, impact, validated) {
-    const box = impact.indoorBox || {};
-    const optFields = ['roomVolumeM3', 'outdoorHours', 'dailyKm', 'commuteDaysPerWeek', 'commuteFrom', 'commuteTo'];
-    const optional = Object.fromEntries(optFields.map((f) => [f, validated[f] ?? null]));
-    optional.roomVolumeM3 = validated.roomVolumeM3 ?? box.roomVolumeM3 ?? null;
-    const flags = ['noExhaustTadka', 'indoorIncenseOrCoil', 'dryJhaduSweeping', 'sealed24hNoFlush'].map((f) =>
-      Boolean(validated[f])
-    );
-    return sha256Hex({
-      kind: 'plan',
-      lang: validated.lang,
-      profile: validated.profile || impact.profile,
-      profiles: validated.profiles,
-      maskType: validated.maskType,
-      purifierMode: validated.purifierMode,
-      optional,
-      flags,
-      communityActions: validated.communityActions || [],
-      snapshot: buildSnapshotKeyPart(snapshot)
-    });
-  }
-
-  async function enhancePlan({ snapshot, impact, baselinePlan, validated }) {
-    const key = buildPlanCoalesceKey(snapshot, impact, validated);
-    const cached = planCache.get(key);
-    if (cached) {
-      return { ...cached, snapshot, impact };
-    }
-    const inputPayload = {
-      lang: validated.lang,
-      city: snapshot.location.city,
-      current: snapshot.current,
-      ventilationWindow: snapshot.ventilationWindow,
-      peakSmogWindow: snapshot.peakSmogWindow,
-      whatChangedToday: snapshot.whatChangedToday,
-      impactSummary: {
-        profile: impact.profile,
-        dose: impact.dose,
-        indoorBox: impact.indoorBox,
-        co2eSavedKgPerWeek: impact.co2eSavedKgPerWeek,
-        pm25AvoidedGPerWeek: impact.pm25AvoidedGPerWeek,
-        communityMultipliers: impact.communityMultipliers
+  try {
+    const interaction = await client.interactions.create(
+      {
+        model: cfg.model,
+        system_instruction: cfg.systemInstruction,
+        input: JSON.stringify(cfg.inputPayload),
+        store: false,
+        response_format: { type: 'text', mime_type: 'application/json', schema: cfg.schema }
       },
-      baselinePlan: {
-        headlinePlainEnglish: baselinePlan.headlinePlainEnglish,
-        threeAnchorRoutine: baselinePlan.threeAnchorRoutine,
-        profileGuidance: baselinePlan.profileGuidance,
-        whatsappBrief: baselinePlan.commuteAndCommunity.whatsappBrief
-      },
-      safetyLimits: SAFETY_LIMITS
-    };
-
-    const res = await runCoalesced(key, () =>
-      invokeInteraction(STATIC_PLAN_SYSTEM_INSTRUCTION, inputPayload, PLAN_RESPONSE_SCHEMA)
+      {
+        signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+        timeout_ms: GEMINI_TIMEOUT_MS,
+        retries: { strategy: 'none' }
+      }
     );
-    const generatedAt = new Date(now()).toISOString();
-
-    if (!res.ok) {
-      return { source: 'fallback', fallbackReason: res.reason, generatedAt, snapshot, impact, plan: baselinePlan };
+    const rawText = extractInteractionText(interaction);
+    if (!rawText) {
+      return { ok: false, reason: 'invalid_schema' };
     }
+    return { ok: true, parsed: JSON.parse(rawText) };
+  } catch (err) {
+    const apiKey = cfg.getApiKey();
+    const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), [apiKey]);
+    console.warn('Gemini interaction failed; falling back:', safeMsg);
+    if (err instanceof SyntaxError) {
+      return { ok: false, reason: 'invalid_schema' };
+    }
+    return { ok: false, reason: classifyErrorReason(err, apiKey) };
+  }
+}
 
-    const merged = mergeValidatedPlan(res.parsed, baselinePlan, Number(snapshot.current.naqi), [getApiKey()]);
-    if (!merged) {
-      return {
-        source: 'fallback',
-        fallbackReason: 'safety_or_schema_rejected',
-        generatedAt,
-        snapshot,
-        impact,
-        plan: baselinePlan
+/**
+ * Finalize, validate, and cache a plan enhancement interaction result.
+ * @param {{ ok: boolean, reason?: string, parsed?: Record<string, unknown> }} res
+ * @param {{
+ *   snapshot: Record<string, unknown>,
+ *   impact: Record<string, unknown>,
+ *   baselinePlan: Record<string, unknown>,
+ *   generatedAt: string,
+ *   apiKey: string,
+ *   planCache: ReturnType<typeof createTtlCache>,
+ *   cacheKey: string
+ * }} ctx
+ * @returns {Record<string, unknown>}
+ */
+function finalizePlanResult(res, { snapshot, impact, baselinePlan, generatedAt, apiKey, planCache, cacheKey }) {
+  if (!res.ok) {
+    if (res.reason !== 'missing_api_key') {
+      console.warn('Gemini plan enhancement degraded to fallback:', res.reason);
+    }
+    return { source: 'fallback', fallbackReason: res.reason, generatedAt, snapshot, impact, plan: baselinePlan };
+  }
+  const merged = mergeValidatedPlan(res.parsed, baselinePlan, Number(snapshot.current.naqi), [apiKey]);
+  if (!merged) {
+    console.warn('Gemini plan rejected by schema or medical safety floor; using fallback');
+    return { source: 'fallback', fallbackReason: 'safety_or_schema_rejected', generatedAt, snapshot, impact, plan: baselinePlan };
+  }
+  const verifiedResult = { source: 'gemini', generatedAt, snapshot, impact, plan: merged };
+  planCache.set(cacheKey, verifiedResult, PLAN_CACHE_TTL_MS);
+  return verifiedResult;
+}
+
+/**
+ * Create the Gemini Interactions service with circuit breaker, coalescing, and fallback.
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   clientFactory?: (opts: { apiKey: string }) => { interactions: { create: Function } },
+ *   now?: () => number
+ * }} [deps]
+ * @returns {{
+ *   enhancePlan: (args: Record<string, unknown>) => Promise<Record<string, unknown>>,
+ *   answerChat: (args: Record<string, unknown>) => Promise<Record<string, unknown>>
+ * }}
+ */
+export function createGeminiService(deps = {}) {
+  const env = deps.env ?? process.env;
+  const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
+  const model = resolveValidModel(env.GEMINI_MODEL);
+  const customClientFactory = typeof deps.clientFactory === 'function' ? deps.clientFactory : null;
+  const planCache = createTtlCache({ maxEntries: 100, now });
+  const coalescer = createRequestCoalescer();
+  const getApiKey = () => String(env.GEMINI_API_KEY ?? '').trim();
+  const getClient = createClientLoader(getApiKey, customClientFactory);
+  const checkAndIncrementQuota = createQuotaTracker(
+    parseCap(env.GEMINI_DAILY_CAP, 400),
+    parseCap(env.GEMINI_RPM_CAP, 20),
+    now
+  );
+  const invoke = (systemInstruction, inputPayload, schema) =>
+    invokeGeminiInteraction({ getClient, checkAndIncrementQuota, getApiKey, model, systemInstruction, inputPayload, schema });
+
+  return {
+    enhancePlan: async ({ snapshot, impact, baselinePlan, validated }) => {
+      const cacheKey = buildPlanCoalesceKey(snapshot, impact, validated);
+      const cached = planCache.get(cacheKey);
+      if (cached) {
+        return { ...cached, snapshot, impact };
+      }
+      const inputPayload = buildPlanInputPayload(snapshot, impact, baselinePlan, validated);
+      const res = await coalescer.run(cacheKey, () => invoke(STATIC_PLAN_SYSTEM_INSTRUCTION, inputPayload, PLAN_RESPONSE_SCHEMA));
+      return finalizePlanResult(res, {
+        snapshot, impact, baselinePlan, generatedAt: new Date(now()).toISOString(), apiKey: getApiKey(), planCache, cacheKey
+      });
+    },
+    answerChat: async ({ message, history, lang, snapshot, impact }) => {
+      const naqi = Number(snapshot.current.naqi);
+      const citedMetrics = {
+        naqi, pm25: Number(snapshot.current.pm25), ventilationWindow: snapshot.ventilationWindow.label, avoidedUg: Number(impact.dose.avoidedUg)
       };
+      const key = buildChatCoalesceKey({ message, history, lang, snapshot, impact });
+      const inputPayload = buildChatInputPayload({ message, history, lang, snapshot, impact });
+      const res = await coalescer.run(key, () => invoke(STATIC_CHAT_SYSTEM_INSTRUCTION, inputPayload, CHAT_RESPONSE_SCHEMA));
+      return buildChatResult(res, { message, history, lang, snapshot, impact, naqi, citedMetrics }, getApiKey());
     }
-
-    const verifiedResult = { source: 'gemini', generatedAt, snapshot, impact, plan: merged };
-    planCache.set(key, verifiedResult, PLAN_CACHE_TTL_MS);
-    return verifiedResult;
-  }
-
-  function buildChatFallback(res, { message, history, lang, snapshot, impact, naqi }) {
-    const fallback = generateFallbackChatReply({ message, history, lang, snapshot, impact });
-    const defaultNotice = lang === 'hi' ? 'गंभीर प्रदूषण सतर्कता सक्रिय' : 'High-AQI medical red-flag active';
-    return {
-      reply: fallback.reply,
-      source: 'fallback',
-      fallbackReason: res.ok ? 'safety_or_schema_rejected' : res.reason,
-      groundedNaqi: naqi,
-      citedMetrics: fallback.citedMetrics,
-      ...(naqi > 300 ? { safetyNotice: defaultNotice } : {})
-    };
-  }
-
-  function validateNoticeField(rawNotice, naqi, secrets) {
-    if (rawNotice === undefined || rawNotice === null) {
-      return { valid: true, value: undefined };
-    }
-    if (typeof rawNotice !== 'string') {
-      return { valid: false, value: undefined };
-    }
-    if (rawNotice.trim() === '') {
-      return { valid: true, value: undefined };
-    }
-    const clean = checkSafeString(rawNotice, 300, naqi, secrets);
-    return clean ? { valid: true, value: clean } : { valid: false, value: undefined };
-  }
-
-  function buildChatResult(res, ctx) {
-    if (!res.ok) {
-      return buildChatFallback(res, ctx);
-    }
-    const secrets = [getApiKey()];
-    const reply = checkSafeString(res.parsed?.reply, 1200, ctx.naqi, secrets);
-    const noticeCheck = validateNoticeField(res.parsed?.safetyNotice, ctx.naqi, secrets);
-    if (!reply || !noticeCheck.valid) {
-      return buildChatFallback(res, ctx);
-    }
-    return {
-      reply,
-      source: 'gemini',
-      groundedNaqi: ctx.naqi,
-      citedMetrics: ctx.citedMetrics,
-      ...(noticeCheck.value ? { safetyNotice: noticeCheck.value } : {})
-    };
-  }
-
-  async function answerChat({ message, history, lang, snapshot, impact }) {
-    const naqi = Number(snapshot.current.naqi);
-    const citedMetrics = {
-      naqi,
-      pm25: Number(snapshot.current.pm25),
-      ventilationWindow: snapshot.ventilationWindow.label,
-      avoidedUg: Number(impact.dose.avoidedUg)
-    };
-    const key = sha256Hex({
-      kind: 'chat',
-      message,
-      history,
-      lang,
-      location: snapshot.location,
-      current: snapshot.current,
-      ventilationWindow: snapshot.ventilationWindow,
-      profile: impact.profile,
-      mask: impact.mask,
-      cInUgM3: impact.indoorBox?.cInUgM3 ?? null,
-      avoidedUg: impact.dose?.avoidedUg ?? null
-    });
-
-    const inputPayload = {
-      lang,
-      message,
-      history,
-      snapshot: {
-        city: snapshot.location.city,
-        current: snapshot.current,
-        ventilationWindow: snapshot.ventilationWindow,
-        peakSmogWindow: snapshot.peakSmogWindow
-      },
-      impact: {
-        profile: impact.profile,
-        mask: impact.mask,
-        indoorBox: impact.indoorBox,
-        dose: impact.dose,
-        co2eSavedKgPerWeek: impact.co2eSavedKgPerWeek,
-        pm25AvoidedGPerWeek: impact.pm25AvoidedGPerWeek
-      },
-      safetyLimits: SAFETY_LIMITS
-    };
-
-    const res = await runCoalesced(key, () =>
-      invokeInteraction(STATIC_CHAT_SYSTEM_INSTRUCTION, inputPayload, CHAT_RESPONSE_SCHEMA)
-    );
-    return buildChatResult(res, { message, history, lang, snapshot, impact, naqi, citedMetrics });
-  }
-
-  return { enhancePlan, answerChat };
+  };
 }

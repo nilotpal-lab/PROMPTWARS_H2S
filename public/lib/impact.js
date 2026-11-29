@@ -4,6 +4,43 @@
  * Indian commute / RWA community emissions savings engine.
  */
 
+import { clamp } from './aqi.js';
+
+/**
+ * @typedef {{
+ *   id: string,
+ *   label: string,
+ *   labelHi: string,
+ *   ventilationRateM3PerDay: number,
+ *   maskAllowed: boolean,
+ *   defaultOutdoorHours: number,
+ *   exertionFactor: number
+ * }} HouseholdProfileSpec
+ * @typedef {{
+ *   cInTotal: number,
+ *   cInOutdoorShare: number,
+ *   cInSourceShare: number,
+ *   indoorSourceUgPerHour: number,
+ *   cadrM3h: number,
+ *   purifierAch: number,
+ *   roomSizeGate: 'inactive' | 'optimal' | 'undersized' | 'oversized_room',
+ *   estimatedCo2Ppm: number,
+ *   indoorOutdoorRatio: number
+ * }} IndoorBoxState
+ * @typedef {{
+ *   commuteOutdoor: number,
+ *   cookingIndoor: number,
+ *   baselineIndoor: number,
+ *   totalUg: number,
+ *   effective24hConcUgM3: number
+ * }} DoseBreakdown
+ * @typedef {{
+ *   co2eSavedKgPerWeek: number,
+ *   pm25AvoidedGPerWeek: number,
+ *   isBeneficialSwap: boolean
+ * }} CommuteSavings
+ */
+
 const MASK_EFFICIENCY = Object.freeze({
   none: 0,
   cloth: 0.2,
@@ -168,17 +205,6 @@ export const COMMUNITY_ACTIONS = Object.freeze({
     pm25AvoidedGPerHouseholdWeek: 9.5
   })
 });
-
-/**
- * Clamp numeric value within [min, max].
- * @param {number} value
- * @param {number} min
- * @param {number} max
- * @returns {number}
- */
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
-}
 
 /**
  * Parse a finite number clamped to [min, max], returning fallback otherwise.
@@ -424,28 +450,31 @@ function normalizeImpactOptions(input) {
 }
 
 /**
- * Calculate household steady-state indoor concentration, 3-slice inhaled dose,
- * adult-equivalent cigarette risk, and commute/community emissions savings.
- * @param {Record<string, unknown>} [input]
- * @returns {Record<string, unknown>}
+ * Run paired mitigated and unmitigated baseline indoor box & dose simulations.
+ * @param {Record<string, unknown>} opts
+ * @param {number} maskEff
+ * @returns {{
+ *   mitigatedBox: IndoorBoxState,
+ *   mitigatedDose: DoseBreakdown,
+ *   baselineDose: DoseBreakdown,
+ *   avoidedUg: number,
+ *   percentReduced: number
+ * }}
  */
-export function calculateHouseholdImpact(input = {}) {
-  const opts = normalizeImpactOptions(input);
-  const maskInfo = resolveMaskEfficiency(opts.profileSpec, opts.maskType);
-
+function computeMitigatedAndBaseline(opts, maskEff) {
   const mitigatedBox = computeIndoorBoxState({
-    outdoorPm25: opts.outdoorPm25,
-    roomVolumeM3: opts.roomVolumeM3,
-    purifierMode: opts.purifierMode,
-    noExhaustTadka: opts.noExhaustTadka,
-    indoorIncenseOrCoil: opts.indoorIncenseOrCoil,
-    dryJhaduSweeping: opts.dryJhaduSweeping,
-    sealed24hNoFlush: opts.sealed24hNoFlush
+    outdoorPm25: Number(opts.outdoorPm25),
+    roomVolumeM3: Number(opts.roomVolumeM3),
+    purifierMode: String(opts.purifierMode),
+    noExhaustTadka: Boolean(opts.noExhaustTadka),
+    indoorIncenseOrCoil: Boolean(opts.indoorIncenseOrCoil),
+    dryJhaduSweeping: Boolean(opts.dryJhaduSweeping),
+    sealed24hNoFlush: Boolean(opts.sealed24hNoFlush)
   });
 
   const baselineBox = computeIndoorBoxState({
-    outdoorPm25: opts.outdoorPm25,
-    roomVolumeM3: opts.roomVolumeM3,
+    outdoorPm25: Number(opts.outdoorPm25),
+    roomVolumeM3: Number(opts.roomVolumeM3),
     purifierMode: 'none',
     noExhaustTadka: true,
     indoorIncenseOrCoil: true,
@@ -454,17 +483,17 @@ export function calculateHouseholdImpact(input = {}) {
   });
 
   const mitigatedDose = computeDoseSlices({
-    outdoorPm25: opts.outdoorPm25,
-    outdoorHours: opts.outdoorHours,
-    profileSpec: opts.profileSpec,
-    maskEff: maskInfo.maskEff,
+    outdoorPm25: Number(opts.outdoorPm25),
+    outdoorHours: Number(opts.outdoorHours),
+    profileSpec: /** @type {HouseholdProfileSpec} */ (opts.profileSpec),
+    maskEff,
     box: mitigatedBox
   });
 
   const baselineDose = computeDoseSlices({
-    outdoorPm25: opts.outdoorPm25,
-    outdoorHours: opts.outdoorHours,
-    profileSpec: opts.profileSpec,
+    outdoorPm25: Number(opts.outdoorPm25),
+    outdoorHours: Number(opts.outdoorHours),
+    profileSpec: /** @type {HouseholdProfileSpec} */ (opts.profileSpec),
     maskEff: 0,
     box: baselineBox
   });
@@ -473,14 +502,26 @@ export function calculateHouseholdImpact(input = {}) {
   const percentReduced =
     baselineDose.totalUg > 0 ? Math.round((avoidedUg / baselineDose.totalUg) * 100) : 0;
 
-  const commuteSavings = computeCommuteSavings(
-    opts.commuteFrom,
-    opts.commuteTo,
-    opts.dailyKm,
-    opts.commuteDaysPerWeek
-  );
-  const community = computeCommunityImpact(opts.communityActions, commuteSavings);
+  return { mitigatedBox, mitigatedDose, baselineDose, avoidedUg, percentReduced };
+}
 
+/**
+ * Assemble the structured household impact payload from box, dose, and community metrics.
+ * @param {Record<string, unknown>} opts
+ * @param {{ maskEff: number, maskBlocked: boolean, effectiveMaskType: string }} maskInfo
+ * @param {{
+ *   mitigatedBox: IndoorBoxState,
+ *   mitigatedDose: DoseBreakdown,
+ *   baselineDose: DoseBreakdown,
+ *   avoidedUg: number,
+ *   percentReduced: number
+ * }} sim
+ * @param {CommuteSavings} commuteSavings
+ * @param {Record<string, unknown>} community
+ * @returns {Record<string, unknown>}
+ */
+function buildHouseholdImpactPayload(opts, maskInfo, sim, commuteSavings, community) {
+  const { mitigatedBox, mitigatedDose, baselineDose, avoidedUg, percentReduced } = sim;
   return {
     profile: opts.profileId,
     mask: {
@@ -522,4 +563,30 @@ export function calculateHouseholdImpact(input = {}) {
     communityMultipliers: community.communityMultipliers,
     selectedCommunityActions: community.selectedActions
   };
+}
+
+/**
+ * Calculate household steady-state indoor concentration, 3-slice inhaled dose,
+ * adult-equivalent cigarette risk, and commute/community emissions savings.
+ * @param {Record<string, unknown>} [input]
+ * @returns {Record<string, unknown>}
+ */
+export function calculateHouseholdImpact(input = {}) {
+  const opts = normalizeImpactOptions(input);
+  const maskInfo = resolveMaskEfficiency(
+    /** @type {HouseholdProfileSpec} */ (opts.profileSpec),
+    String(opts.maskType)
+  );
+  const sim = computeMitigatedAndBaseline(opts, maskInfo.maskEff);
+  const commuteSavings = computeCommuteSavings(
+    String(opts.commuteFrom),
+    String(opts.commuteTo),
+    Number(opts.dailyKm),
+    Number(opts.commuteDaysPerWeek)
+  );
+  const community = computeCommunityImpact(
+    /** @type {readonly string[]} */ (opts.communityActions),
+    commuteSavings
+  );
+  return buildHouseholdImpactPayload(opts, maskInfo, sim, commuteSavings, community);
 }

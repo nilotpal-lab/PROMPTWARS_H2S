@@ -3,12 +3,20 @@
  * plus synchronized 24h HTML table population (100% XSS-safe, zero inline styles).
  */
 
+import { GRAP_LABELS, clamp, normalizeHour24 } from '../lib/aqi.js';
 import { formatNumber } from './i18n.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const PLOT = Object.freeze({ left: 52, right: 540, top: 72, bottom: 252, width: 488, height: 180 });
 
-function svgEl(tag, attrs = {}, text = null) {
+/**
+ * Create an SVG namespaced element with attributes and optional textContent.
+ * @param {string} tag
+ * @param {Record<string, string | number>} [attrs]
+ * @param {string | number | null} [text]
+ * @returns {SVGElement}
+ */
+export function svgEl(tag, attrs = {}, text = null) {
   const node = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) {
     node.setAttribute(k, String(v));
@@ -19,6 +27,14 @@ function svgEl(tag, attrs = {}, text = null) {
   return node;
 }
 
+/**
+ * Build a diagonal hatch SVG pattern for color-blind accessible chart fills.
+ * @param {string} id
+ * @param {string} bgHex
+ * @param {string} stripeHex
+ * @param {number} angle
+ * @returns {SVGElement}
+ */
 function createHatchPattern(id, bgHex, stripeHex, angle) {
   const pattern = svgEl('pattern', {
     id,
@@ -32,6 +48,10 @@ function createHatchPattern(id, bgHex, stripeHex, angle) {
   return pattern;
 }
 
+/**
+ * Build `<defs>` hatch patterns for the 24-hour PM2.5 chart.
+ * @returns {SVGElement}
+ */
 function buildChartDefs() {
   const defs = svgEl('defs');
   defs.append(createHatchPattern('vent-hatch', '#ECF7F0', '#1E7E45', 45));
@@ -39,19 +59,32 @@ function buildChartDefs() {
   return defs;
 }
 
+/**
+ * Resolve the normalized 0..23 IST hour for an hourly forecast entry.
+ * @param {{ istHour?: number } | null | undefined} entry
+ * @param {number} idx
+ * @returns {number}
+ */
 function resolveHourAt(entry, idx) {
   const raw = Number(entry?.istHour);
-  return Number.isFinite(raw) ? ((Math.trunc(raw) % 24) + 24) % 24 : idx % 24;
+  return Number.isFinite(raw) ? normalizeHour24(raw) : normalizeHour24(idx);
 }
 
+/**
+ * Collect contiguous index ranges `[startIdx, endIdx]` matching a modular `[startHour, endHour)` window.
+ * @param {readonly { istHour?: number }[]} hourly
+ * @param {number} startHour
+ * @param {number} endHour
+ * @returns {Array<[number, number]>}
+ */
 function collectWindowRuns(hourly, startHour, endHour) {
-  const span = (((endHour - startHour) % 24) + 24) % 24 || 2;
+  const span = normalizeHour24(endHour - startHour) || 2;
   const runs = [];
   let activeStart = -1;
 
   for (let i = 0; i < hourly.length; i += 1) {
     const hr = resolveHourAt(hourly[i], i);
-    const inside = ((hr - startHour + 24) % 24) < span;
+    const inside = normalizeHour24(hr - startHour) < span;
     if (inside && activeStart < 0) {
       activeStart = i;
     } else if (!inside && activeStart >= 0) {
@@ -65,6 +98,15 @@ function collectWindowRuns(hourly, startHour, endHour) {
   return runs;
 }
 
+/**
+ * Draw a hatched highlight band rectangle within plot bounds and return its centered label X.
+ * @param {SVGElement} svg
+ * @param {[number, number]} run
+ * @param {number} totalHours
+ * @param {string} colorHex
+ * @param {string} patternId
+ * @returns {number}
+ */
 function drawBandRect(svg, run, totalHours, colorHex, patternId) {
   const denom = Math.max(totalHours - 1, 1);
   const [startIdx, endIdx] = run;
@@ -73,7 +115,7 @@ function drawBandRect(svg, run, totalHours, colorHex, patternId) {
     ? PLOT.left + ((endIdx + 1) / denom) * PLOT.width
     : PLOT.right;
   const rectW = Math.min(PLOT.right - xStart, Math.max(20, rawEndX - xStart));
-  const clampedX = Math.max(PLOT.left, Math.min(PLOT.right - rectW, xStart));
+  const clampedX = clamp(xStart, PLOT.left, PLOT.right - rectW);
 
   svg.append(svgEl('rect', {
     x: clampedX.toFixed(1),
@@ -84,15 +126,24 @@ function drawBandRect(svg, run, totalHours, colorHex, patternId) {
     stroke: colorHex,
     'stroke-width': 1
   }));
-  return Math.min(PLOT.right - 64, Math.max(PLOT.left + 64, clampedX + rectW / 2));
+  return clamp(clampedX + rectW / 2, PLOT.left + 64, PLOT.right - 64);
 }
 
+/**
+ * Draw all wrapped runs for a ventilation or peak smog window and return header label placement.
+ * @param {SVGElement} svg
+ * @param {{ startHour?: number, endHour?: number, label?: string } | null | undefined} win
+ * @param {readonly { istHour?: number }[]} hourly
+ * @param {string} colorHex
+ * @param {string} patternId
+ * @returns {{ x: number, text: string, color: string } | null}
+ */
 function drawWindowBand(svg, win, hourly, colorHex, patternId) {
   if (!win) {
     return null;
   }
-  const start = Number.isFinite(Number(win.startHour)) ? ((Math.trunc(Number(win.startHour)) % 24) + 24) % 24 : 13;
-  const end = Number.isFinite(Number(win.endHour)) ? ((Math.trunc(Number(win.endHour)) % 24) + 24) % 24 : (start + 2) % 24;
+  const start = Number.isFinite(Number(win.startHour)) ? normalizeHour24(Number(win.startHour)) : 13;
+  const end = Number.isFinite(Number(win.endHour)) ? normalizeHour24(Number(win.endHour)) : normalizeHour24(start + 2);
   const runs = collectWindowRuns(hourly, start, end);
   let labelX = null;
 
@@ -105,6 +156,12 @@ function drawWindowBand(svg, win, hourly, colorHex, patternId) {
   return labelX !== null && win.label ? { x: labelX, text: String(win.label), color: colorHex } : null;
 }
 
+/**
+ * Render non-overlapping ventilation and peak smog callout labels above the plot area.
+ * @param {SVGElement} svg
+ * @param {{ x: number, text: string, color: string } | null} ventLabel
+ * @param {{ x: number, text: string, color: string } | null} peakLabel
+ */
 function drawHeaderBandLabels(svg, ventLabel, peakLabel) {
   const placed = [ventLabel, peakLabel].filter(Boolean);
   const tooClose = placed.length === 2 && Math.abs(placed[0].x - placed[1].x) < 168;
@@ -130,6 +187,11 @@ function drawHeaderBandLabels(svg, ventLabel, peakLabel) {
   }
 }
 
+/**
+ * Select 3-hour tick indices along the 24-hour X-axis.
+ * @param {readonly { istHour?: number }[]} hourly
+ * @returns {number[]}
+ */
 function collectAxisTickIndices(hourly) {
   const indices = [];
   for (let i = 0; i < hourly.length; i += 1) {
@@ -143,6 +205,12 @@ function collectAxisTickIndices(hourly) {
   return hourly.length > 1 ? [0, hourly.length - 1] : [0];
 }
 
+/**
+ * Draw horizontal grid lines, the 90 µg/m³ threshold line, and X-axis time ticks.
+ * @param {SVGElement} svg
+ * @param {number} maxY
+ * @param {readonly { istHour?: number }[]} hourly
+ */
 function drawGridAndAxes(svg, maxY, hourly) {
   for (const val of [0, Math.round(maxY / 2), maxY]) {
     const y = PLOT.bottom - (val / maxY) * PLOT.height;
@@ -166,11 +234,16 @@ function drawGridAndAxes(svg, maxY, hourly) {
   const denom = Math.max(hourly.length - 1, 1);
   for (const idx of collectAxisTickIndices(hourly)) {
     const hr = resolveHourAt(hourly[idx], idx);
-    const x = Math.min(PLOT.right - 18, Math.max(PLOT.left + 18, PLOT.left + (idx / denom) * PLOT.width));
+    const x = clamp(PLOT.left + (idx / denom) * PLOT.width, PLOT.left + 18, PLOT.right - 18);
     svg.append(svgEl('text', { x: x.toFixed(1), y: 277, 'text-anchor': 'middle', fill: '#4A5565', 'font-size': 14.5 }, `${String(hr).padStart(2, '0')}:00`));
   }
 }
 
+/**
+ * Draw the top legend strip for the 24-hour PM2.5 chart.
+ * @param {SVGElement} svg
+ * @param {boolean} isHi
+ */
 function drawLegend(svg, isHi) {
   const items = [
     { x: 52, fill: '#0B57D0', stroke: '#0B57D0', label: 'PM2.5 (µg/m³)' },
@@ -183,6 +256,14 @@ function drawLegend(svg, isHi) {
   }
 }
 
+/**
+ * Draw the PM2.5 area fill, curve polyline, and current-hour point marker.
+ * @param {SVGElement} svg
+ * @param {readonly number[]} values
+ * @param {readonly { istHour?: number }[]} hourly
+ * @param {number} maxY
+ * @param {number} currentHour
+ */
 function drawCurveAndMarker(svg, values, hourly, maxY, currentHour) {
   const denom = Math.max(hourly.length - 1, 1);
   const pts = values.map((v, idx) => {
@@ -202,6 +283,13 @@ function drawCurveAndMarker(svg, values, hourly, maxY, currentHour) {
   svg.append(svgEl('circle', { cx: activePt[0], cy: activePt[1], r: 6, fill: '#0B57D0', stroke: '#FFFFFF', 'stroke-width': 2 }));
 }
 
+/**
+ * Build accessible SVG `<title>` and `<desc>` nodes summarizing the 24-hour curve.
+ * @param {Record<string, any>} snapshot
+ * @param {readonly number[]} values
+ * @param {boolean} isHi
+ * @returns {[SVGElement, SVGElement]}
+ */
 function buildChartTitleDesc(snapshot, values, isHi) {
   const city = snapshot.location?.city || 'City';
   const ventLabel = snapshot.ventilationWindow?.label || '';
@@ -245,22 +333,29 @@ export function renderPm25Chart(svg, snapshot, lang) {
   drawCurveAndMarker(svg, values, hourly, maxY, curHour);
 }
 
-const GRAP_HI_MAP = Object.freeze({
-  'Stage I': 'चरण I',
-  'Stage II': 'चरण II',
-  'Stage III': 'चरण III',
-  'Stage IV (Severe+)': 'चरण IV (अति गंभीर)'
-});
-
+/**
+ * Format localized NAQI category + CAQM GRAP stage label for table rows.
+ * @param {{ category?: string, categoryHi?: string, grapStage?: string | null }} item
+ * @param {'en' | 'hi'} lang
+ * @returns {string}
+ */
 function formatCategoryGrap(item, lang) {
-  const baseCat = (lang === 'hi' ? item.categoryHi || item.category : item.category) || '—';
+  const safeLang = lang === 'hi' ? 'hi' : 'en';
+  const baseCat = (safeLang === 'hi' ? item.categoryHi || item.category : item.category) || '—';
   if (!item.grapStage) {
     return baseCat;
   }
-  const stage = lang === 'hi' ? (GRAP_HI_MAP[item.grapStage] || item.grapStage) : item.grapStage;
+  const stage = GRAP_LABELS[safeLang][item.grapStage] || item.grapStage;
   return `${baseCat} (${stage})`;
 }
 
+/**
+ * Build a single `<tr>` row for the accessible 24-hour forecast table.
+ * @param {Record<string, any>} item
+ * @param {number} idx
+ * @param {'en' | 'hi'} lang
+ * @returns {HTMLTableRowElement}
+ */
 function buildHourlyRow(item, idx, lang) {
   const tr = document.createElement('tr');
   const hr = resolveHourAt(item, idx);
@@ -294,6 +389,12 @@ export function renderHourlyDataTable(tbody, snapshot, lang) {
   tbody.replaceChildren(...rows);
 }
 
+/**
+ * Build the 3-slice inhaled PM2.5 dose descriptors for SVG rendering.
+ * @param {{ commuteOutdoor?: number, cookingIndoor?: number, baselineIndoor?: number }} dose
+ * @param {boolean} isHi
+ * @returns {Array<{ val: number, fill: string, stroke: string, label: string }>}
+ */
 function buildDoseSlices(dose, isHi) {
   return [
     { val: Math.max(0, Number(dose.commuteOutdoor) || 0), fill: '#0B57D0', stroke: '#0B57D0', label: isHi ? 'बाहर / सफर से संपर्क' : 'Outdoor / Commute' },
@@ -302,6 +403,12 @@ function buildDoseSlices(dose, isHi) {
   ];
 }
 
+/**
+ * Draw the horizontal dose bar track and proportionally sized slice rectangles.
+ * @param {SVGElement} svg
+ * @param {readonly { val: number, fill: string, stroke: string }[]} slices
+ * @param {number} totalRaw
+ */
 function drawDoseTrackAndSlices(svg, slices, totalRaw) {
   svg.append(svgEl('rect', { x: 14, y: 14, width: 492, height: 36, rx: 4, fill: '#F1EFEA', stroke: '#CBD2D9', 'stroke-width': 1 }));
   if (totalRaw <= 0) {
@@ -314,6 +421,24 @@ function drawDoseTrackAndSlices(svg, slices, totalRaw) {
       svg.append(svgEl('rect', { x: cursor.toFixed(1), y: 14, width: segW.toFixed(1), height: 36, fill: s.fill, stroke: s.stroke, 'stroke-width': 1 }));
       cursor += segW;
     }
+  }
+}
+
+/**
+ * Draw stacked legend rows beneath the 3-slice dose bar.
+ * @param {SVGElement} svg
+ * @param {readonly { val: number, fill: string, stroke: string, label: string }[]} slices
+ * @param {number} totalRaw
+ * @param {'en' | 'hi'} lang
+ */
+function drawDoseLegendRows(svg, slices, totalRaw, lang) {
+  const unit = lang === 'hi' ? 'µg/दिन' : 'µg/day';
+  let legendY = 78;
+  for (const s of slices) {
+    const pct = totalRaw > 0 ? Math.round((s.val / totalRaw) * 100) : 0;
+    svg.append(svgEl('rect', { x: 14, y: legendY - 13, width: 16, height: 16, rx: 3, fill: s.fill, stroke: s.stroke, 'stroke-width': 1 }));
+    svg.append(svgEl('text', { x: 38, y: legendY + 1, fill: '#141B24', 'font-size': 14, 'font-weight': 600 }, `${s.label}: ${formatNumber(s.val, lang)} ${unit} (${pct}%)`));
+    legendY += 32;
   }
 }
 
@@ -341,13 +466,5 @@ export function renderDoseBarSvg(svg, impact, lang) {
   svg.setAttribute('viewBox', '0 0 520 168');
   svg.replaceChildren(title, desc, defs);
   drawDoseTrackAndSlices(svg, slices, totalRaw);
-
-  let legendY = 78;
-  for (const s of slices) {
-    const pct = totalRaw > 0 ? Math.round((s.val / totalRaw) * 100) : 0;
-    const unit = isHi ? 'µg/दिन' : 'µg/day';
-    svg.append(svgEl('rect', { x: 14, y: legendY - 13, width: 16, height: 16, rx: 3, fill: s.fill, stroke: s.stroke, 'stroke-width': 1 }));
-    svg.append(svgEl('text', { x: 38, y: legendY + 1, fill: '#141B24', 'font-size': 14, 'font-weight': 600 }, `${s.label}: ${formatNumber(s.val, lang)} ${unit} (${pct}%)`));
-    legendY += 32;
-  }
+  drawDoseLegendRows(svg, slices, totalRaw, lang);
 }

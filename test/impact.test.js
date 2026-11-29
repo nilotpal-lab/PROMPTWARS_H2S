@@ -150,4 +150,48 @@ describe('lib/impact.js — Indoor Box Model, Dosimetry & Emissions Savings', ()
     assert.equal(safe.mask.effective, 'none');
     assert.equal(safe.indoorBox.roomSizeGate, 'inactive');
   });
+
+  it('handles same-mode commute, wfh/anti_idling source modes, zero outdoor PM2.5, and default args', () => {
+    const sameMode = calculateHouseholdImpact({
+      commuteFrom: 'petrol_car',
+      commuteTo: 'petrol_car',
+      dailyKm: 20
+    });
+    assert.equal(sameMode.commute.co2eSavedKgPerWeek, 0);
+    assert.equal(sameMode.commute.pm25AvoidedGPerWeek, 0);
+    assert.equal(sameMode.commute.isBeneficialSwap, false);
+
+    const fromWfh = calculateHouseholdImpact({
+      commuteFrom: 'wfh',
+      commuteTo: 'metro_bus',
+      dailyKm: 20
+    });
+    assert.equal(fromWfh.commute.co2eSavedKgPerWeek, 0);
+    assert.equal(fromWfh.commute.pm25AvoidedGPerWeek, 0);
+    assert.equal(fromWfh.commute.isBeneficialSwap, false);
+
+    const fromAntiIdling = calculateHouseholdImpact({
+      commuteFrom: 'anti_idling',
+      commuteTo: 'metro_bus',
+      dailyKm: 20
+    });
+    assert.equal(fromAntiIdling.commute.co2eSavedKgPerWeek, 0);
+    assert.equal(fromAntiIdling.commute.isBeneficialSwap, false);
+
+    const zeroOutdoor = calculateHouseholdImpact({
+      outdoorPm25: 0,
+      noExhaustTadka: false,
+      indoorIncenseOrCoil: false,
+      dryJhaduSweeping: false,
+      sealed24hNoFlush: false,
+      communityActions: ['compost_leaves', 'compost_leaves', 'unknown_action']
+    });
+    assert.equal(zeroOutdoor.indoorBox.indoorOutdoorRatio, 1);
+    assert.deepEqual(zeroOutdoor.selectedCommunityActions, ['compost_leaves']);
+
+    const defaults = calculateHouseholdImpact();
+    assert.equal(defaults.profile, 'commuter');
+    const nullInput = calculateHouseholdImpact(null);
+    assert.equal(nullInput.profile, 'commuter');
+  });
 });

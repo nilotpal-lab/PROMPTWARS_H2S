@@ -129,4 +129,74 @@ describe('lib/validation.js — Strict Input Validation, Sanitization & Prototyp
       false
     );
   });
+
+  it('rejects >2*maxLength DoS strings, non-integer floats, tampered prototypes, C1/bidi controls, whitespace numbers, and invalid arrays/context', () => {
+    // Tampered prototypes & deep nesting (> 20)
+    assert.equal(hasForbiddenKeys(Object.create({ safe: 1 })), true);
+    class SubArray extends Array {}
+    assert.equal(hasForbiddenKeys(new SubArray(1, 2)), true);
+    let deep = { leaf: 1 };
+    for (let i = 0; i < 22; i += 1) {
+      deep = { child: deep };
+    }
+    assert.equal(hasForbiddenKeys(deep), true);
+
+    // C1 (\u0085, \u009f) + Unicode bidi (\u202A-\u202E, \u2066-\u2069) + CR (\r) stripping
+    const bidiAndC1 = 'A\u0085B\u009fC\u202ED\u2066E\u2069F\rG';
+    assert.equal(sanitizePlainText(bidiAndC1), 'ABCDEF G');
+
+    // Default validateAqiQuery() and invalid lang / preset / lon-only / whitespace number / floats / city DoS
+    assert.equal(validateAqiQuery().ok, true);
+    assert.equal(validateAqiQuery({ lang: 'fr' }).ok, false);
+    assert.equal(validateAqiQuery({ preset: 123 }).ok, false);
+    assert.equal(validateAqiQuery({ lon: '77.2' }).ok, false);
+    assert.equal(validateAqiQuery({ calibratedAqi: '   ' }).ok, false);
+    assert.equal(validateAqiQuery({ calibratedAqi: 420.5 }).ok, false);
+    assert.equal(validateAqiQuery({ calibratedAqi: '310.25' }).ok, false);
+    assert.equal(validateAqiQuery({ city: 123 }).ok, false);
+    assert.equal(validateAqiQuery({ city: 'a'.repeat(81) }).ok, false);
+    assert.equal(validateAqiQuery({ city: ' '.repeat(161) }).ok, false);
+
+    // Plan validation: non-integer floats, invalid arrays, empty profiles default, city > 80 / non-string
+    assert.equal(validatePlanRequest({ commuteDaysPerWeek: 3.5 }).ok, false);
+    assert.equal(validatePlanRequest({ calibratedAqi: 200.5 }).ok, false);
+    assert.equal(validatePlanRequest({ profiles: 'commuter' }).ok, false);
+    assert.equal(
+      validatePlanRequest({
+        profiles: ['infant', 'school_child', 'elderly_cardiac', 'asthmatic', 'commuter', 'outdoor_worker', 'extra']
+      }).ok,
+      false
+    );
+    assert.equal(validatePlanRequest({ communityActions: 'compost_leaves' }).ok, false);
+    assert.equal(validatePlanRequest({ communityActions: ['unknown_action'] }).ok, false);
+    assert.equal(
+      validatePlanRequest({
+        communityActions: ['compost_leaves', 'watchman_thermal_gear', 'school_no_idling_dg_stagger', 'extra']
+      }).ok,
+      false
+    );
+    assert.equal(validatePlanRequest({ city: 'x'.repeat(81) }).ok, false);
+    assert.equal(validatePlanRequest({ city: 42 }).ok, false);
+
+    const emptyProfilesPlan = validatePlanRequest({ profiles: [] });
+    assert.equal(emptyProfilesPlan.ok, true);
+    assert.deepEqual(emptyProfilesPlan.data.profiles, ['commuter']);
+
+    // Chat validation: raw DoS message/turn, empty turn, non-array history, content alias, invalid context
+    assert.equal(validateChatRequest(null).ok, false);
+    assert.equal(validateChatRequest({ message: ' '.repeat(1001) }).ok, false);
+    assert.equal(validateChatRequest({ message: 'hi', history: 'not-an-array' }).ok, false);
+    assert.equal(validateChatRequest({ message: 'hi', history: [{ role: 'user', text: '   ' }] }).ok, false);
+    assert.equal(validateChatRequest({ message: 'hi', history: [{ role: 'user', text: '<<<>>>' }] }).ok, false);
+    assert.equal(validateChatRequest({ message: 'hi', history: [{ role: 'user', text: ' '.repeat(1001) }] }).ok, false);
+    assert.equal(validateChatRequest({ message: 'hi', context: 'bad' }).ok, false);
+    assert.equal(validateChatRequest({ message: 'hi', context: { maskType: 'bad' } }).ok, false);
+
+    const contentAliasChat = validateChatRequest({
+      message: 'hi',
+      history: [{ role: 'model', content: 'Hello from model' }]
+    });
+    assert.equal(contentAliasChat.ok, true);
+    assert.equal(contentAliasChat.data.history[0].text, 'Hello from model');
+  });
 });

@@ -4,25 +4,18 @@
  */
 
 import {
-  SCENARIO_PRESETS,
+  IST_OFFSET_MS,
   buildAirQualitySnapshot,
   classifyNaqi,
   computeNaqi
 } from '../lib/aqi.js';
 import {
-  COMMUTE_FACTORS,
-  COMMUNITY_ACTIONS,
   PROFILE_PARAMS,
   calculateHouseholdImpact
 } from '../lib/impact.js';
 
 export {
-  COMMUTE_FACTORS,
-  COMMUNITY_ACTIONS,
   PROFILE_PARAMS,
-  SCENARIO_PRESETS,
-  buildAirQualitySnapshot,
-  calculateHouseholdImpact,
   classifyNaqi,
   computeNaqi
 };
@@ -48,18 +41,22 @@ export function computeImpactMirror(outdoorPm25, household) {
 }
 
 /**
- * Compute current calendar date string (YYYY-MM-DD) in Asia/Kolkata safely.
+ * Compute current calendar date string (YYYY-MM-DD) in Asia/Kolkata safely (+330m fallback).
  * @returns {string}
  */
 export function getTodayIstKey() {
   try {
     return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
   } catch (_err) {
-    return new Date().toISOString().slice(0, 10);
+    return new Date(Date.now() + IST_OFFSET_MS).toISOString().slice(0, 10);
   }
 }
 
-export function loadSavedLang() {
+/**
+ * Load saved UI language preference from localStorage with safe `'en'` fallback.
+ * @returns {'en' | 'hi'}
+ */
+function loadSavedLang() {
   try {
     const val = window.localStorage.getItem('vayumitra:lang');
     return val === 'hi' ? 'hi' : 'en';
@@ -68,6 +65,10 @@ export function loadSavedLang() {
   }
 }
 
+/**
+ * Persist UI language preference to localStorage safely.
+ * @param {'en' | 'hi'} lang
+ */
 export function saveLang(lang) {
   try {
     window.localStorage.setItem('vayumitra:lang', lang === 'hi' ? 'hi' : 'en');
@@ -76,7 +77,12 @@ export function saveLang(lang) {
   }
 }
 
-export function loadChecklist(dateKey) {
+/**
+ * Load completed routine checklist flags for an IST calendar date key.
+ * @param {string} dateKey
+ * @returns {Record<string, boolean>}
+ */
+function loadChecklist(dateKey) {
   try {
     const raw = window.localStorage.getItem(`vayumitra:checks:${dateKey}`);
     const parsed = raw ? JSON.parse(raw) : {};
@@ -86,6 +92,11 @@ export function loadChecklist(dateKey) {
   }
 }
 
+/**
+ * Persist completed routine checklist flags for an IST calendar date key.
+ * @param {string} dateKey
+ * @param {Record<string, boolean>} checks
+ */
 export function saveChecklist(dateKey, checks) {
   try {
     window.localStorage.setItem(`vayumitra:checks:${dateKey}`, JSON.stringify(checks));
@@ -94,6 +105,10 @@ export function saveChecklist(dateKey, checks) {
   }
 }
 
+/**
+ * Create the deterministic 0ms boot state seeded from the Delhi winter smog preset.
+ * @returns {Record<string, unknown>}
+ */
 export function createInitialState() {
   const baseSnapshot = buildAirQualitySnapshot({ presetId: 'delhi-severe' });
   const hourly24h = baseSnapshot.hourly24h;

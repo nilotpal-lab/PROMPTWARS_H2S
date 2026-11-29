@@ -2,6 +2,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SCENARIO_PRESETS,
+  clamp,
+  normalizeHour24,
+  formatVentilationGuidance,
   computeNaqi,
   classifyNaqi,
   cpcbPm25SubIndexToUgM3,
@@ -292,5 +295,82 @@ describe('lib/aqi.js — CPCB NAQI, Unit Conversions & PBL Physics', () => {
     assert.equal(fromOversized24Field.hourly24h.length, 24);
     assert.equal(fromOversized24Field.tomorrowWindow.startHour, 14);
     assert.equal(fromOversized24Field.tomorrowWindow.endHour, 16);
+  });
+
+  it('handles extreme AQI extrapolation, null inversion/PBL inputs, bad timestamps, empty ventilation, and EN/HI guidance', () => {
+    assert.equal(clamp(15, 0, 10), 10);
+    assert.equal(normalizeHour24(NaN), 0);
+    assert.equal(normalizeHour24(-2), 22);
+    assert.equal(normalizeHour24(24), 0);
+
+    // US EPA > 500 extrapolation & non-finite guards
+    assert.equal(usEpaPm25AqiToUgM3(600), 650.4);
+    assert.equal(usEpaPm25AqiToUgM3(NaN), 0);
+    assert.equal(cpcbPm25SubIndexToUgM3(NaN), 0);
+    assert.equal(classifyNaqi(NaN).naqi, 0);
+    assert.equal(computeNaqi(null).naqi, 0);
+    assert.equal(computeNaqi({ co: 1000, coUnit: 'ug/m3' }).subIndices.co, 50);
+    assert.equal(computeNaqi({ co: 1.0 }).subIndices.co, 50);
+
+    // Null / invalid inversion risk inputs
+    assert.deepEqual(computeInversionRisk(null, null), {
+      ventilationCoefficient: null,
+      inversionRisk: 'Moderate',
+      pblMeters: null,
+      windSpeed10mMs: null
+    });
+    assert.equal(computeInversionRisk(300, NaN).ventilationCoefficient, null);
+
+    // Empty / null calibration inputs
+    assert.deepEqual(applyPblCalibration([], 100), []);
+    assert.deepEqual(applyPblCalibration(null, 100), []);
+    const uncalibrated = applyPblCalibration([{ time: '2026-11-25T10:00', pm2_5: 50 }], null);
+    assert.equal(uncalibrated[0].pm25, 50);
+
+    // Non-string / malformed timestamps in extractIstHour and VC tie-breaking
+    const weirdWindow = findVentilationWindow([
+      { time: 12345, pm25: 80, pblMeters: 400, windSpeed10mMs: 1.0 },
+      { time: 'not-a-timestamp', pm25: 80, pblMeters: 400, windSpeed10mMs: 1.0 },
+      { time: 'badT00:00Z', pm25: 80, pblMeters: 400, windSpeed10mMs: 1.0 },
+      { hour: 13, pm25: 80, pblMeters: 1200, windSpeed10mMs: 3.0 },
+      { hour: 14, pm25: 80, pblMeters: 1200, windSpeed10mMs: 3.0 }
+    ]);
+    assert.equal(weirdWindow.startHour, 13);
+    assert.equal(weirdWindow.endHour, 15);
+
+    // Empty & single-point ventilation window fallback
+    const emptyWin = findVentilationWindow([]);
+    assert.equal(emptyWin.label, '13:00–15:00 IST');
+    assert.equal(emptyWin.confidence, 'safe');
+    const singleWin = findVentilationWindow([{ istHour: 11, pm25: 70 }]);
+    assert.equal(singleWin.isDaytime, false);
+    assert.equal(singleWin.startHour, 11);
+
+    // formatVentilationGuidance across safe / brief_only / avoid / fallback in EN & HI
+    assert.match(formatVentilationGuidance({ label: '13:00–15:00 IST', avgPm25: 60, confidence: 'safe' }, 'en'), /20–30 min/);
+    assert.match(formatVentilationGuidance({ label: '13:00–15:00 IST', avgPm25: 60, confidence: 'safe' }, 'hi'), /20–30 मिनट/);
+    assert.match(formatVentilationGuidance({ label: '13:00–15:00 IST', avgPm25: 140, confidence: 'brief_only' }, 'en'), /15–20 min/);
+    assert.match(formatVentilationGuidance({ label: '13:00–15:00 IST', avgPm25: 140, confidence: 'brief_only' }, 'hi'), /15–20 मिनट/);
+    assert.match(formatVentilationGuidance({ label: '13:00–15:00 IST', avgPm25: 250, confidence: 'avoid' }, 'en'), /5 min/);
+    assert.match(formatVentilationGuidance({ label: '13:00–15:00 IST', avgPm25: 250, confidence: 'avoid' }, 'hi'), /5 मिनट/);
+    assert.match(formatVentilationGuidance(null, 'en'), /15–20 min/);
+
+    // Yesterday trends (better, steady, worse) and steady/better diurnal defaults
+    const defaultSnap = buildAirQualitySnapshot();
+    assert.equal(defaultSnap.location.presetId, 'delhi-severe');
+    const nullSnap = buildAirQualitySnapshot(null);
+    assert.equal(nullSnap.location.presetId, 'delhi-severe');
+
+    const coastalMidday = buildAirQualitySnapshot({ presetId: 'coastal-moderate', currentHourIst: 14 });
+    assert.equal(coastalMidday.whatChangedToday.trend, 'better');
+    const igpMidday = buildAirQualitySnapshot({ presetId: 'igp-very-poor', currentHourIst: 14 });
+    assert.equal(igpMidday.whatChangedToday.trend, 'steady');
+
+    const betterYesterday = buildAirQualitySnapshot({ presetId: 'coastal-moderate', yesterday: { peakPm25: 300 } });
+    assert.equal(betterYesterday.whatChangedToday.trend, 'better');
+    const steadyYesterday = buildAirQualitySnapshot({ presetId: 'coastal-moderate', yesterday: { peakPm25: coastalMidday.current.pm25 + 30 } });
+    assert.equal(steadyYesterday.whatChangedToday.trend, 'steady');
+    const worseYesterday = buildAirQualitySnapshot({ presetId: 'delhi-severe', yesterday: { peakPm25: 50, naqi: 80 } });
+    assert.equal(worseYesterday.whatChangedToday.trend, 'worse');
   });
 });

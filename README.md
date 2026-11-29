@@ -1,5 +1,9 @@
 # VayuMitra
 
+[![CI](https://github.com/nilotpal-lab/PROMPTWARS_H2S/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node.js >=22.0.0](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](package.json)
+
 Urban Air Quality & Winter Smog Assistant built for **Hack2Skill x Google PromptWars (All-India Virtual Edition) — Challenge 6**.
 
 **Live App**: [https://vayumitra-three.vercel.app/](https://vayumitra-three.vercel.app/)
@@ -23,17 +27,21 @@ VayuMitra helps Indian households plan daily routines around winter thermal inve
   6. **User Calibration & Stale Cache**: Manual local monitor override (`calibratedAqi` / `calibratedPm25`) + bounded in-memory LRU/TTL fresh & stale fallback (`createTtlCache`, while optional Upstash Redis REST backs distributed rate limiting via `createDistributedRateLimiter`)
   7. **Deterministic Baseline**: Curated winter smog presets (`delhi-severe`, `igp-very-poor`, `coastal-moderate`, dynamically anchored to current IST hour) and deterministic bilingual plan/chat fallback when `GEMINI_API_KEY` is unset or rate/quota limits trigger
 
-## Prerequisites & Commands
+## Prerequisites, Scripts & Testing
 
 - **Node.js**: `>=22.0.0`
 
 ```bash
-npm ci                 # Install exact locked dependencies
-npm start              # Start Express server on PORT (loads .env if present)
-npm run dev            # Start server in watch mode
-npm run sync:lib       # Mirror lib/*.js into public/lib/*.js for browser imports
-npm run test:coverage  # Run node:test suite with --experimental-test-coverage
-npm run check          # Run eslint . --max-warnings 0 && node --test test/*.test.js
+npm ci                               # Install exact locked dependencies
+npm start                            # Start Express server on PORT (loads .env if present)
+npm run dev                          # Start server in watch mode
+npm run sync:lib                     # Mirror lib/*.js into public/lib/*.js for browser imports
+node scripts/sync-lib.mjs --check    # Verify public/lib/*.js matches lib/*.js
+npm run lint                         # Run ESLint with --max-warnings 0
+npm test                             # Run full node:test suite (test/*.test.js)
+npm run test:e2e                     # Run end-to-end journey suite (test/e2e_journey.test.js)
+npm run test:coverage                # Run node:test suite with --experimental-test-coverage
+npm run check                        # Run npm run lint && npm test
 ```
 
 ## Environment Variables
@@ -43,6 +51,7 @@ Copy `.env.example` to `.env` for local runs (do not commit `.env`). None of the
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `3000` | Local HTTP port for `server/index.js` |
+| `TRUST_PROXY` | — | Set `TRUST_PROXY=1` to trust `X-Forwarded-*` headers behind a reverse proxy (auto-enabled when `VERCEL=1`, `FLY_APP_NAME`, or `RENDER` is set) |
 | `GEMINI_API_KEY` | — | Optional `@google/genai` API key enabling AI-personalized `/api/plan` narration & `/api/chat` copilot; all core features and deterministic bilingual plan/chat run without it |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Allowlisted Gemini model (`/^gemini-[a-z0-9.-]+$/`) |
 | `GEMINI_DAILY_CAP` | `400` | Daily circuit-breaker request cap for Gemini calls |
@@ -63,6 +72,7 @@ Copy `.env.example` to `.env` for local runs (do not commit `.env`). None of the
 ## Repository Layout
 
 ```text
+├── .github/workflows/ci.yml      # GitHub Actions CI (sync check, lint, tests, coverage)
 ├── api/index.js                  # Vercel serverless entrypoint (no port binding)
 ├── lib/                          # Pure isomorphic ES modules (zero Node/browser globals)
 │   ├── aqi.js                    # CPCB NAQI, inverse converters, PBL calibration, presets
@@ -70,11 +80,20 @@ Copy `.env.example` to `.env` for local runs (do not commit `.env`). None of the
 │   ├── recommender.js            # Bilingual routine, 230V CR & medical guardrails, chat fallback
 │   └── validation.js             # Input schemas, bounds, sanitization, prototype guards
 ├── server/                       # Express 5 app, caching, allowlisted HTTP client, Gemini/AQI services
-├── scripts/sync-lib.mjs          # Zero-dep sync mirroring lib/*.js -> public/lib/*.js
+├── scripts/sync-lib.mjs          # Zero-dep sync mirroring lib/*.js -> public/lib/*.js (--check in CI)
 ├── public/                       # Strict-CSP bilingual static frontend, synced lib/, & WebP diagrams
 ├── test/                         # node:test suites (domain, parity, cache/services, HTTP security, assets, axe-core UI)
+│   └── e2e_journey.test.js       # Full HTTP + UI end-to-end user journey tests
+├── .editorconfig                 # Editor formatting defaults (UTF-8, LF, 2-space indent)
 ├── .env.example                  # Sample environment variables
+├── LICENSE                       # MIT license text
 ├── eslint.config.js              # ESLint 9 flat config (isomorphic / Node / browser split)
+├── jsconfig.json                 # JSDoc/TypeScript checkJs configuration
 ├── package.json                  # Scripts and dependency manifest
+├── sonar-project.properties      # SonarQube/SonarCloud source and exclusion settings
 └── vercel.json                   # Buildless static output, /api rewrite, CSP & security headers
 ```
+
+## License
+
+Released under the [MIT License](LICENSE).

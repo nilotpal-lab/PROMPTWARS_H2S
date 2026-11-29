@@ -3,7 +3,7 @@
  * formatters, and DOM localization helpers.
  */
 
-export const I18N_STRINGS = Object.freeze({
+const I18N_STRINGS = Object.freeze({
   en: Object.freeze({
     pageTitle: 'VayuMitra — Daily Smog & Air Action Guide',
     skipToContent: 'Skip to main content',
@@ -390,17 +390,18 @@ export function getStrings(lang) {
 }
 
 /**
- * Format numeric values cleanly with Indian grouping.
+ * Format numeric values cleanly with locale-aware Indian grouping.
  * @param {number} value
- * @param {string} _lang
+ * @param {string} [lang]
  * @param {number} [maxDecimals]
  * @returns {string}
  */
-export function formatNumber(value, _lang, maxDecimals = 0) {
+export function formatNumber(value, lang = 'en', maxDecimals = 0) {
   if (!Number.isFinite(value)) {
     return '—';
   }
-  return new Intl.NumberFormat('en-IN', { maximumFractionDigits: maxDecimals }).format(value);
+  const locale = lang === 'hi' ? 'hi-IN' : 'en-IN';
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: maxDecimals }).format(value);
 }
 
 /**
@@ -427,6 +428,13 @@ export function syncProfileSelectOptions(doc, checkedProfiles, selectedProfile, 
   select.value = validList.includes(selectedProfile) ? selectedProfile : validList[0];
 }
 
+/**
+ * Copy dictionary values onto elements matching a localization attribute.
+ * @param {Document} doc
+ * @param {Record<string, unknown>} dict
+ * @param {string} attrName
+ * @param {string} targetAttr
+ */
 function localizeAttrTargets(doc, dict, attrName, targetAttr) {
   for (const el of doc.querySelectorAll(`[${attrName}]`)) {
     const key = el.getAttribute(attrName);
@@ -436,6 +444,11 @@ function localizeAttrTargets(doc, dict, attrName, targetAttr) {
   }
 }
 
+/**
+ * Localize `<option>` labels for static select controls.
+ * @param {Document} root
+ * @param {Record<string, unknown>} dict
+ */
 function localizeSelectOptions(root, dict) {
   for (const [selectId, pairs] of Object.entries(OPTION_KEYS)) {
     const select = root.getElementById ? root.getElementById(selectId) : root.querySelector(`#${selectId}`);

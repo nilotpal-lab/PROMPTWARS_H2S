@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { createTtlCache, createSlidingRateLimiter, createDistributedRateLimiter } from '../server/cache.js';
+import { createTtlCache, createSlidingRateLimiter, createDistributedRateLimiter, createRequestCoalescer } from '../server/cache.js';
 import { ALLOWED_HOSTS, redactSecrets, safeFetch } from '../server/httpClient.js';
 import { createAirQualityService } from '../server/airQualityService.js';
 import { clauseViolatesSafety, createGeminiService } from '../server/geminiService.js';
@@ -151,6 +151,95 @@ describe('server/cache.js — Bounded LRU/TTL Cache & Sliding Rate Limiter', () 
     assert.equal((await unreachable.consume('ip2')).allowed, true);
     assert.equal((await unreachable.consume('ip2')).allowed, false);
   });
+
+  it('handles ttlMs <= 0, .has(), .delete(), invalid Upstash URLs/HTTP 500/bad JSON, and createRequestCoalescer()', async () => {
+    let clock = 5000;
+    const cache = createTtlCache({ maxEntries: 0, now: () => clock });
+    assert.equal(cache.maxEntries, 1);
+
+    cache.set('k1', 'v1', 1000);
+    assert.equal(cache.has('k1'), true);
+    assert.equal(cache.set('k1', 'v2', 1000), true);
+    assert.equal(cache.get('k1'), 'v2');
+
+    // ttlMs <= 0 or non-finite deletes existing key and returns false
+    assert.equal(cache.set('k1', 'v3', 0), false);
+    assert.equal(cache.has('k1'), false);
+    cache.set('k2', 'v2', 1000);
+    assert.equal(cache.set('k2', 'v4', -50), false);
+    assert.equal(cache.delete('k2'), false);
+    assert.equal(cache.set('k3', 'v5', NaN), false);
+
+    // Sliding limiter multi-stamp prune & clear
+    const sliding = createSlidingRateLimiter({ windowMs: 1000, maxRequests: 3, now: () => clock });
+    sliding.consume('');
+    sliding.consume('');
+    clock += 1500;
+    assert.equal(sliding.consume('').remaining, 2);
+    assert.equal(sliding.size, 1);
+    sliding.clear();
+    assert.equal(sliding.size, 0);
+
+    // Invalid Upstash URLs fall back to local limiter
+    const badProto = createDistributedRateLimiter({ redisUrl: 'http://evil.example', redisToken: 'tok', maxRequests: 1 });
+    assert.equal((await badProto.consume('')).allowed, true);
+    assert.equal((await badProto.consume('')).allowed, false);
+    assert.equal(badProto.size, 1);
+    badProto.clear();
+    assert.equal(badProto.size, 0);
+
+    const badUrl = createDistributedRateLimiter({ redisUrl: 'not-a-valid-url', redisToken: 'tok', maxRequests: 1 });
+    assert.equal((await badUrl.consume('u1')).allowed, true);
+
+    // Localhost HTTP allowed + HTTP 500 / malformed pipeline JSON fallback
+    const http500Limiter = createDistributedRateLimiter({
+      redisUrl: 'http://127.0.0.1:8787/',
+      redisToken: 'tok',
+      maxRequests: 1,
+      fetchImpl: async () => new Response('err', { status: 500 })
+    });
+    assert.equal((await http500Limiter.consume('u2')).allowed, true);
+
+    const badJsonLimiter = createDistributedRateLimiter({
+      redisUrl: 'https://mock-upstash.example',
+      redisToken: 'tok',
+      maxRequests: 1,
+      fetchImpl: async () => new Response(JSON.stringify([{ error: 'ERR' }]), { status: 200 })
+    });
+    assert.equal((await badJsonLimiter.consume('u3')).allowed, true);
+
+    // createRequestCoalescer concurrency, size, async reject, and sync throw cleanup
+    const coalescer = createRequestCoalescer();
+    let runs = 0;
+    const p1 = coalescer.run('job1', async () => {
+      runs += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return 'ok';
+    });
+    assert.equal(coalescer.size, 1);
+    const p2 = coalescer.run('job1', async () => 'duplicate');
+    assert.deepEqual(await Promise.all([p1, p2]), ['ok', 'ok']);
+    assert.equal(runs, 1);
+    assert.equal(coalescer.size, 0);
+
+    await assert.rejects(
+      () =>
+        coalescer.run('jobFail', async () => {
+          throw new Error('async-boom');
+        }),
+      /async-boom/
+    );
+    assert.equal(coalescer.size, 0);
+
+    await assert.rejects(
+      () =>
+        coalescer.run('jobSync', () => {
+          throw new Error('sync-boom');
+        }),
+      /sync-boom/
+    );
+    assert.equal(coalescer.size, 0);
+  });
 });
 
 describe('server/httpClient.js — SSRF Guards, Byte Cap & Secret Redaction', () => {
@@ -226,6 +315,111 @@ describe('server/httpClient.js — SSRF Guards, Byte Cap & Secret Redaction', ()
     );
     assert.doesNotMatch(scrubbed, /tok123|ak456|k789|mapkey999|AIzaSyDummySecretValue123456/);
     assert.match(scrubbed, /\/csv\/\[REDACTED\]\//);
+  });
+
+  it('handles redactSecrets(null), UPSTASH/Bearer redaction, malformed/non-standard-port URLs, Content-Length & text() overflows, and missing fetchImpl', async () => {
+    assert.equal(redactSecrets(null), '');
+    assert.equal(redactSecrets(undefined), '');
+
+    const prevToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'env-upstash-secret-999';
+    try {
+      const redacted = redactSecrets(
+        'Authorization: Bearer bearer-tok-123 UPSTASH_REDIS_REST_TOKEN=upstash-inline env-upstash-secret-999',
+        [null, 'abc']
+      );
+      assert.doesNotMatch(redacted, /bearer-tok-123|upstash-inline|env-upstash-secret-999/);
+      assert.match(redacted, /Authorization: Bearer \[REDACTED\]/);
+      assert.match(redacted, /UPSTASH_REDIS_REST_TOKEN=\[REDACTED\]/);
+    } finally {
+      if (prevToken === undefined) {
+        delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      } else {
+        process.env.UPSTASH_REDIS_REST_TOKEN = prevToken;
+      }
+    }
+
+    await assert.rejects(() => safeFetch('not a valid url'), /malformed outbound URL/i);
+    await assert.rejects(() => safeFetch('https://api.open-meteo.com:8443/v1/forecast'), /non-standard port/i);
+
+    await assert.rejects(
+      () =>
+        safeFetch('https://api.open-meteo.com/v1/forecast', {
+          maxBytes: 100,
+          fetchImpl: async () => new Response('ok', { status: 200, headers: { 'content-length': '500' } })
+        }),
+      /Content-Length 500 exceeds 100/i
+    );
+
+    await assert.rejects(
+      () =>
+        safeFetch('https://api.open-meteo.com/v1/forecast', {
+          maxBytes: 10,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            body: null,
+            text: async () => '0123456789abcdef'
+          })
+        }),
+      /exceeded 10 byte limit/i
+    );
+
+    const textOk = await safeFetch('https://api.open-meteo.com/v1/forecast', {
+      maxBytes: 50,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        body: null,
+        text: async () => 'short-ok'
+      })
+    });
+    assert.equal(await textOk.text(), 'short-ok');
+
+    // Empty/undefined chunk in stream & non-Error throw redaction
+    let reads = 0;
+    const sparseBody = {
+      getReader: () => ({
+        read: async () => {
+          reads += 1;
+          if (reads === 1) return { done: false, value: undefined };
+          if (reads === 2) return { done: false, value: new Uint8Array(Buffer.from('ok')) };
+          return { done: true, value: undefined };
+        },
+        releaseLock: () => {},
+        cancel: async () => {}
+      })
+    };
+    const sparseRes = await safeFetch('https://api.open-meteo.com/v1/forecast', {
+      fetchImpl: async () => ({ ok: true, status: 200, headers: new Headers(), body: sparseBody })
+    });
+    assert.equal(await sparseRes.text(), 'ok');
+
+    await assert.rejects(
+      () =>
+        safeFetch('https://api.open-meteo.com/v1/forecast', {
+          fetchImpl: async () => {
+            throw 'Authorization: Bearer leaked-str-token';
+          }
+        }),
+      (err) => {
+        assert.doesNotMatch(err.message, /leaked-str-token/);
+        return true;
+      }
+    );
+
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = undefined;
+    try {
+      await assert.rejects(
+        () => safeFetch('https://api.open-meteo.com/v1/forecast'),
+        /No fetch implementation available/i
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 });
 
@@ -599,6 +793,139 @@ describe('server/airQualityService.js — Parallel Fan-out, Normalization & Fall
     const cityRes = await svc.getAirQuality({ city: 'Delhi' });
     assert.equal(cityRes.location.city, 'Delhi');
     assert.ok(requestedUrls.some((u) => u.includes('filters%5Bcity%5D=Delhi')));
+  });
+
+  it('handles leading/trailing null PM2.5, all-null yesterday, missing hourly.time, malformed FIRMS/CPCB/WAQI, HTTP 500s, and 503 vs 404 geocoder', async () => {
+    const times72h = Array.from({ length: 72 }, (_, i) => {
+      const day = 24 + Math.floor(i / 24);
+      const hour = String(i % 24).padStart(2, '0');
+      return `2026-11-${day}T${hour}:00`;
+    });
+    const pmSeries = times72h.map((_, i) => (i < 24 ? null : 120));
+    // Leading null and trailing null in forward slice (index 24..71)
+    pmSeries[24] = null;
+    pmSeries[71] = null;
+
+    const clock = new Date('2026-11-25T00:00:00+05:30').getTime();
+    const svc = createAirQualityService({
+      now: () => clock,
+      env: { WAQI_API_KEY: 'wk', DATA_GOV_IN_API_KEY: 'ck', NASA_FIRMS_MAP_KEY: 'fk' },
+      fetchImpl: async (url) => {
+        if (url.startsWith('https://geocoding-api.open-meteo.com')) {
+          if (url.includes('BadGeoOutage')) {
+            return new Response('err', { status: 500 });
+          }
+          if (url.includes('Delhi')) {
+            return new Response('err', { status: 500 });
+          }
+          if (url.includes('BadCoordsCity')) {
+            return new Response(JSON.stringify({ results: [{ name: 'Bad', latitude: 'nan', longitude: 'nan' }] }));
+          }
+          return new Response(JSON.stringify({ results: [] }));
+        }
+        if (url.startsWith('https://air-quality-api.open-meteo.com')) {
+          return new Response(JSON.stringify({ hourly: { time: times72h, pm2_5: pmSeries } }));
+        }
+        if (url.startsWith('https://api.open-meteo.com')) {
+          return new Response('wx down', { status: 500 });
+        }
+        if (url.startsWith('https://api.waqi.info')) {
+          return new Response(
+            JSON.stringify({
+              status: 'ok',
+              data: {
+                iaqi: { pm25: { v: 120 } },
+                city: { name: 'WAQI Station' },
+                attributions: null
+              }
+            })
+          );
+        }
+        if (url.startsWith('https://api.data.gov.in')) {
+          return new Response(
+            JSON.stringify({
+              records: [null, { pollutant_id: 'NO2', avg_value: '40' }, { pollutant_id: 'PM2.5', avg_value: 'bad' }]
+            })
+          );
+        }
+        if (url.startsWith('https://firms.modaps.eosdis.nasa.gov')) {
+          return new Response('lat,lon\n28.6,77.2');
+        }
+        return new Response('{}', { status: 404 });
+      }
+    });
+
+    // Geocoder HTTP 500 for unknown city -> 503 GEOCODER_UNAVAILABLE
+    await assert.rejects(
+      () => svc.getAirQuality({ city: 'BadGeoOutage' }),
+      (err) => err?.statusCode === 503 && err?.code === 'GEOCODER_UNAVAILABLE'
+    );
+    // Geocoder results with invalid coords -> 404 CITY_NOT_FOUND
+    await assert.rejects(
+      () => svc.getAirQuality({ city: 'BadCoordsCity' }),
+      (err) => err?.statusCode === 404 && err?.code === 'CITY_NOT_FOUND'
+    );
+
+    // Geocoder HTTP 500 for known Indian city (Delhi) falls back to KNOWN_INDIAN_CITIES + handles nulls/HTTP500 wx/invalid CPCB/FIRMS/WAQI
+    const delhiRes = await svc.getAirQuality({ city: 'Delhi' });
+    assert.equal(delhiRes.hourly24h[0].rawPm25, 120);
+    assert.equal(delhiRes.hourly24h[0].pm25, 60);
+    assert.equal(delhiRes.whatChangedToday.deltaPm25, null);
+    assert.equal(delhiRes.regionalContext.fireAlert.fireCount, 0);
+    assert.equal(delhiRes.calibration.source, 'waqi-us-epa');
+    assert.equal(delhiRes.attribution.some((a) => a.url === 'https://waqi.info'), true);
+
+    // Non-ok CPCB/FIRMS/WAQI + non-ok WAQI status + malformed attribution URL + missing hourly.time
+    const errSvc = createAirQualityService({
+      now: () => clock,
+      env: { WAQI_API_KEY: 'wk', DATA_GOV_IN_API_KEY: 'ck', NASA_FIRMS_MAP_KEY: 'fk' },
+      fetchImpl: async (url) => {
+        if (url.startsWith('https://air-quality-api.open-meteo.com')) {
+          return new Response(JSON.stringify({ hourly: {} }));
+        }
+        if (url.startsWith('https://api.waqi.info')) {
+          return new Response(JSON.stringify({ status: 'error', data: { iaqi: { pm25: { v: 100 } } } }));
+        }
+        return new Response('err', { status: 500 });
+      }
+    });
+    const missingTimeFallback = await errSvc.getAirQuality({ lat: 28.61, lon: 77.21 });
+    assert.equal(missingTimeFallback.sourceTier, 'fallback-preset');
+
+    // Empty FIRMS CSV + empty CPCB records + malformed WAQI attribution URL
+    const edgeSvc = createAirQualityService({
+      now: () => clock,
+      env: { WAQI_API_KEY: 'wk', DATA_GOV_IN_API_KEY: 'ck', NASA_FIRMS_MAP_KEY: 'fk' },
+      fetchImpl: async (url) => {
+        if (url.startsWith('https://air-quality-api.open-meteo.com')) {
+          return new Response(JSON.stringify(makeOpenMeteoAqPayload()));
+        }
+        if (url.startsWith('https://api.open-meteo.com')) {
+          return new Response(JSON.stringify({ hourly: {} }));
+        }
+        if (url.startsWith('https://api.waqi.info')) {
+          return new Response(
+            JSON.stringify({
+              status: 'ok',
+              data: {
+                iaqi: { pm25: { v: 120 } },
+                attributions: [{ name: 'BadUrl', url: 'http://[broken' }, { name: 'EmptyUrl', url: '' }]
+              }
+            })
+          );
+        }
+        if (url.startsWith('https://api.data.gov.in')) {
+          return new Response(JSON.stringify({ records: [] }));
+        }
+        if (url.startsWith('https://firms.modaps.eosdis.nasa.gov')) {
+          return new Response('');
+        }
+        return new Response('{}', { status: 404 });
+      }
+    });
+    const edgeRes = await edgeSvc.getAirQuality({ lat: 28.61, lon: 77.21 });
+    assert.equal(edgeRes.sourceTier, 'live-open-meteo+waqi');
+    assert.equal(edgeRes.attribution.some((a) => a.url === 'https://waqi.info'), true);
   });
 });
 
@@ -995,5 +1322,120 @@ describe('server/geminiService.js — Interactions SDK, Coalescing, Quota & Safe
     assert.equal(omHits <= 2, true); // 1 aq + 1 wx fetch (not 4!)
     assert.equal(r1.calibration.source, 'local-naqi');
     assert.equal(r2.current.naqi >= r1.current.naqi, true);
+  });
+
+  it('rejects malformed LLM schema shapes, classifies upstream_error, and blocks double-negative/colon/HTML/SVG bypasses', async () => {
+    const { snapshot, impact, baselinePlan } = buildTestContext();
+    let nextOutput = null;
+
+    const svc = createGeminiService({
+      env: { GEMINI_API_KEY: 'test-key-schema', GEMINI_RPM_CAP: '100' },
+      clientFactory: () => ({
+        interactions: {
+          create: async () => {
+            if (nextOutput instanceof Error) {
+              throw nextOutput;
+            }
+            return nextOutput;
+          }
+        }
+      })
+    });
+
+    const validPlanPayload = {
+      headlinePlainEnglish: 'Delhi NAQI Severe: stay indoors.',
+      threeAnchorRoutine: [
+        { id: 'morning_shield', conflictNote: 'Hold.', actions: ['Stay in.'] },
+        { id: 'midday_flush', conflictNote: 'Flush.', actions: ['Open 15 min.'] },
+        { id: 'evening_lockdown', conflictNote: 'Seal.', actions: ['Run CR box.'] }
+      ],
+      profileGuidance: [{ profileId: 'commuter', priorityAction: 'Wear N95.' }],
+      whatsappBrief: 'Brief'
+    };
+
+    const malformedPlans = [
+      [],
+      { ...validPlanPayload, threeAnchorRoutine: [validPlanPayload.threeAnchorRoutine[0]] },
+      { ...validPlanPayload, threeAnchorRoutine: [null, validPlanPayload.threeAnchorRoutine[1], validPlanPayload.threeAnchorRoutine[2]] },
+      {
+        ...validPlanPayload,
+        threeAnchorRoutine: [
+          { id: 'morning_shield', conflictNote: '', actions: ['Stay in.'] },
+          validPlanPayload.threeAnchorRoutine[1],
+          validPlanPayload.threeAnchorRoutine[2]
+        ]
+      },
+      {
+        ...validPlanPayload,
+        threeAnchorRoutine: [
+          { id: 'morning_shield', conflictNote: 'Hold.', actions: ['Stay in.'] },
+          { id: 'morning_shield', conflictNote: 'Duplicate id.', actions: ['Stay in.'] },
+          validPlanPayload.threeAnchorRoutine[2]
+        ]
+      },
+      { ...validPlanPayload, profileGuidance: 'not-array' },
+      { ...validPlanPayload, profileGuidance: [null] },
+      { ...validPlanPayload, profileGuidance: [{ profileId: 'commuter', priorityAction: '' }] },
+      { ...validPlanPayload, headlinePlainEnglish: 'x'.repeat(481) }
+    ];
+
+    for (const badPlan of malformedPlans) {
+      nextOutput = { output_text: JSON.stringify(badPlan) };
+      const res = await svc.enhancePlan({
+        snapshot,
+        impact,
+        baselinePlan,
+        validated: { lang: 'en', profiles: ['commuter'], maskType: 'n95', purifierMode: 'none', communityActions: [] }
+      });
+      assert.equal(res.source, 'fallback');
+      assert.equal(res.fallbackReason, 'safety_or_schema_rejected');
+    }
+
+    // Empty outputs & interaction.text fallback & non-string/whitespace safetyNotice & low-NAQI fallback
+    nextOutput = { outputs: [] };
+    const emptyOut = await svc.answerChat({ message: 'Hi', history: [], lang: 'en', snapshot, impact });
+    assert.equal(emptyOut.fallbackReason, 'invalid_schema');
+
+    nextOutput = { text: JSON.stringify({ reply: 'NAQI 420 safe slot 13:00-15:00 IST.', safetyNotice: 123 }) };
+    const badNotice = await svc.answerChat({ message: 'Hi', history: [], lang: 'en', snapshot, impact });
+    assert.equal(badNotice.fallbackReason, 'safety_or_schema_rejected');
+
+    nextOutput = { output_text: JSON.stringify({ reply: 'NAQI 420 safe slot 13:00-15:00 IST.', safetyNotice: '   ' }) };
+    const wsNotice = await svc.answerChat({ message: 'Hi', history: [], lang: 'en', snapshot, impact });
+    assert.equal(wsNotice.source, 'gemini');
+    assert.equal(wsNotice.safetyNotice, undefined);
+
+    const lowSnap = buildAirQualitySnapshot({ presetId: 'coastal-moderate', currentHourIst: 14 });
+    nextOutput = new Error('503 Upstream Gemini Error');
+    const upstreamErrLow = await svc.answerChat({ message: 'Hi', history: [], lang: 'en', snapshot: lowSnap, impact });
+    assert.equal(upstreamErrLow.fallbackReason, 'upstream_error');
+    assert.equal(upstreamErrLow.safetyNotice, undefined);
+
+    // upstream_error classification
+    nextOutput = new Error('503 Upstream Gemini Error');
+    const upstreamErr = await svc.answerChat({ message: 'Hi', history: [], lang: 'en', snapshot, impact });
+    assert.equal(upstreamErr.fallbackReason, 'upstream_error');
+
+    // Double-negative bypasses, colon-clause, and broader HTML/SVG UNSAFE_HTML_REGEX
+    const bypassAndXssReplies = [
+      'Putting an N95 on your infant is not harmful.',
+      'Running an ozone ionizer indoors is harmless.',
+      'Washing N95 masks with soap is safe for reuse.',
+      'Myth is false: put N95 on infant.',
+      '<svg onload=alert(1)>',
+      '<!DOCTYPE html>',
+      'javascript:alert(1)',
+      'vbscript:msgbox(1)',
+      'data:text/html,<script>',
+      'Click here onload=alert(1)'
+    ];
+    for (const reply of bypassAndXssReplies) {
+      nextOutput = { output_text: JSON.stringify({ reply }) };
+      const res = await svc.answerChat({ message: 'Advice?', history: [], lang: 'en', snapshot, impact });
+      assert.equal(res.source, 'fallback', `Expected rejection for: ${reply}`);
+      assert.equal(res.fallbackReason, 'safety_or_schema_rejected');
+    }
+
+    assert.equal(clauseViolatesSafety('Myth is false: put N95 on infant'.split(':')[1], 420), true);
   });
 });

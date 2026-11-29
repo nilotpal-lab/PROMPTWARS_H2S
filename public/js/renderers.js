@@ -4,33 +4,19 @@
  */
 
 import {
-  IAQ_HACKS_DATA,
-  MYTH_BUSTERS_DATA,
-  PROFILE_GUIDANCE_DATA,
-  RED_FLAG_GUIDANCE,
-  buildHeadline,
-  buildMedicalRedFlag,
-  buildThreeAnchorRoutine,
-  buildWhatsappBrief,
-  generateDeterministicPlan
-} from '../lib/recommender.js';
+  GRAP_LABELS,
+  INVERSION_LABELS,
+  IST_OFFSET_MS,
+  formatVentilationGuidance
+} from '../lib/aqi.js';
+import { generateDeterministicPlan } from '../lib/recommender.js';
 import { formatNumber, getStrings } from './i18n.js';
 import { getTodayIstKey } from './state.js';
-import { renderPm25Chart, renderHourlyDataTable, renderDoseBarSvg } from './charts.js';
+import { renderDoseBarSvg, renderHourlyDataTable, renderPm25Chart, svgEl } from './charts.js';
 
-export {
-  IAQ_HACKS_DATA,
-  MYTH_BUSTERS_DATA,
-  PROFILE_GUIDANCE_DATA,
-  RED_FLAG_GUIDANCE,
-  buildHeadline,
-  buildMedicalRedFlag,
-  buildThreeAnchorRoutine,
-  buildWhatsappBrief,
-  generateDeterministicPlan
-};
+export { generateDeterministicPlan };
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
+const IST_OFFSET_MINUTES = IST_OFFSET_MS / 60000;
 
 const SEVERITY_CLASSES = Object.freeze([
   'severity-good',
@@ -55,18 +41,21 @@ const BAND_ICON_PATHS = Object.freeze({
 const TOKEN_LABELS = Object.freeze({
   en: {
     confidence: { safe: 'Safe', brief_only: 'Brief flush only', avoid: 'Keep closed' },
-    risk: { High: 'High', Moderate: 'Moderate', Low: 'Low' },
-    grap: { 'Stage I': 'Stage I', 'Stage II': 'Stage II', 'Stage III': 'Stage III', 'Stage IV (Severe+)': 'Stage IV (Severe+)' },
     tier: { preset: 'Preset scenario', 'fallback-preset': 'Fallback scenario', 'live-open-meteo': 'Open-Meteo forecast', cpcb: 'CPCB', waqi: 'WAQI' }
   },
   hi: {
     confidence: { safe: 'सुरक्षित', brief_only: 'केवल संक्षिप्त हवा', avoid: 'बंद रखें' },
-    risk: { High: 'उच्च', Moderate: 'मध्यम', Low: 'कम' },
-    grap: { 'Stage I': 'चरण I', 'Stage II': 'चरण II', 'Stage III': 'चरण III', 'Stage IV (Severe+)': 'चरण IV (अति गंभीर)' },
     tier: { preset: 'मानक परिदृश्य', 'fallback-preset': 'सुरक्षित मानक', 'live-open-meteo': 'Open-Meteo पूर्वानुमान', cpcb: 'CPCB', waqi: 'WAQI' }
   }
 });
 
+/**
+ * Create an HTML element with optional class name and textContent.
+ * @param {string} tag
+ * @param {string | null} [className]
+ * @param {string | number | null} [text]
+ * @returns {HTMLElement}
+ */
 function el(tag, className = null, text = null) {
   const node = document.createElement(tag);
   if (className) {
@@ -78,27 +67,35 @@ function el(tag, className = null, text = null) {
   return node;
 }
 
+/**
+ * Safely assign textContent on a nullable DOM element.
+ * @param {Element | null | undefined} node
+ * @param {string | number} value
+ */
 function setText(node, value) {
   if (node) {
     node.textContent = String(value);
   }
 }
 
+/**
+ * Build the inline severity icon SVG using the shared `svgEl` helper.
+ * @param {string} band
+ * @returns {SVGElement}
+ */
 function createSeverityIconSvg(band) {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('width', '16');
-  svg.setAttribute('height', '16');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '2');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-
-  const path = document.createElementNS(SVG_NS, 'path');
-  path.setAttribute('d', BAND_ICON_PATHS[band] || BAND_ICON_PATHS.moderate);
-  svg.append(path);
+  const svg = svgEl('svg', {
+    viewBox: '0 0 24 24',
+    width: 16,
+    height: 16,
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': 2,
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true'
+  });
+  svg.append(svgEl('path', { d: BAND_ICON_PATHS[band] || BAND_ICON_PATHS.moderate }));
   return svg;
 }
 
@@ -119,7 +116,7 @@ export function collectDomRefs(doc) {
     'sim-dose-value', 'sim-reduced-value', 'sim-indoor-value', 'infant-mask-warning',
     'room-volume-range', 'room-volume-display', 'outdoor-hours-range', 'outdoor-hours-display', 'cadr-gate-badge',
     'daily-km-input', 'daily-km-error', 'commute-days-input', 'commute-days-error',
-    'city-input', 'gps-locate-btn', 'calibrated-aqi-input', 'clear-calibration-btn',
+    'city-input', 'city-error', 'gps-locate-btn', 'calibrated-aqi-input', 'calibration-error', 'clear-calibration-btn',
     'plan-source-badge', 'plan-headline', 'medical-red-flag-banner', 'red-flag-guidance', 'red-flag-signs',
     'routine-anchors', 'profile-guidance-list', 'iaq-hacks-container', 'myth-busters-list',
     'swap-co2-value', 'swap-pm25-value', 'community-multipliers-body',
@@ -136,6 +133,13 @@ export function collectDomRefs(doc) {
   return refs;
 }
 
+/**
+ * Localize telemetry source tier string with optional cached suffix.
+ * @param {string} sourceTier
+ * @param {boolean} stale
+ * @param {'en' | 'hi'} lang
+ * @returns {string}
+ */
 function localizeSourceTier(sourceTier, stale, lang) {
   const tokens = TOKEN_LABELS[lang === 'hi' ? 'hi' : 'en'].tier;
   const parts = String(sourceTier || 'preset')
@@ -148,6 +152,11 @@ function localizeSourceTier(sourceTier, stale, lang) {
   return lang === 'hi' ? `${base} (कैश्ड)` : `${base} (cached)`;
 }
 
+/**
+ * Format attribution entries into a middle-dot separated display string.
+ * @param {unknown} attribution
+ * @returns {string}
+ */
 function formatAttributionList(attribution) {
   if (Array.isArray(attribution)) {
     return attribution.map((item) => (typeof item === 'string' ? item : item?.name || '')).filter(Boolean).join(' · ');
@@ -155,6 +164,12 @@ function formatAttributionList(attribution) {
   return typeof attribution === 'string' ? attribution : 'Open-Meteo CAMS · CPCB NAQI';
 }
 
+/**
+ * Format local monitor calibration note below the hero readout.
+ * @param {Record<string, any> | null | undefined} cal
+ * @param {'en' | 'hi'} lang
+ * @returns {string}
+ */
 function formatCalibrationNote(cal, lang) {
   if (!cal || !cal.applied) {
     return lang === 'hi'
@@ -168,30 +183,29 @@ function formatCalibrationNote(cal, lang) {
     : `Calibrated (${cal.source}): observed PM2.5 ${obs} µg/m³ · factor k₀ = ${k0}`;
 }
 
+/**
+ * Format localized daytime ventilation window guidance via shared `lib/aqi.js` helper.
+ * @param {Record<string, any>} win
+ * @param {'en' | 'hi'} lang
+ * @returns {string}
+ */
 function formatVentDetail(win, lang) {
-  const isHi = lang === 'hi';
-  if (isHi && win.guidanceHi) {
+  const safeLang = lang === 'hi' ? 'hi' : 'en';
+  if (safeLang === 'hi' && win.guidanceHi) {
     return win.guidanceHi;
   }
-  if (!isHi && win.guidanceEn) {
+  if (safeLang === 'en' && win.guidanceEn) {
     return win.guidanceEn;
   }
-  const avg = formatNumber(Math.round(Number(win.avgPm25) || 0), lang);
-  if (win.confidence === 'safe') {
-    return isHi
-      ? `दोपहर औसत ${avg} µg/m³ — 20–30 मिनट खिड़कियां खोलने के लिए सुरक्षित`
-      : `Midday average ${avg} µg/m³ — safe for 20–30 min cross-ventilation`;
-  }
-  if (win.confidence === 'brief_only') {
-    return isHi
-      ? `दोपहर औसत ${avg} µg/m³ — केवल 15–20 मिनट CO₂ निकालने के लिए खोलें`
-      : `Midday average ${avg} µg/m³ — brief 15–20 min flush only to purge indoor CO₂`;
-  }
-  return isHi
-    ? `दोपहर में भी ${avg} µg/m³ अधिक है — खिड़कियां बंद रखें और फ़िल्टर चलाएं`
-    : `Stays >200 µg/m³ (${avg} µg/m³) — keep sealed, limit flush to 5 min post-cooking`;
+  return formatVentilationGuidance(win, safeLang);
 }
 
+/**
+ * Render upwind stubble-fire alert banner when active.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any>} snapshot
+ * @param {boolean} isHi
+ */
 function renderFireAlert(refs, snapshot, isHi) {
   const banner = refs['fire-alert-banner'];
   if (!banner) {
@@ -207,15 +221,22 @@ function renderFireAlert(refs, snapshot, isHi) {
   setText(refs['fire-alert-body'], msg || `${formatNumber(fire.fireCount, isHi ? 'hi' : 'en')} active fires detected across ${fire.region}`);
 }
 
+/**
+ * Render winter thermal inversion trapping banner using shared `INVERSION_LABELS`.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any>} cur
+ * @param {'en' | 'hi'} lang
+ */
 function renderInversionAlert(refs, cur, lang) {
   const banner = refs['inversion-banner'];
   if (!banner) {
     return;
   }
-  const isHi = lang === 'hi';
-  const tokens = TOKEN_LABELS[isHi ? 'hi' : 'en'].risk;
+  const safeLang = lang === 'hi' ? 'hi' : 'en';
+  const isHi = safeLang === 'hi';
   banner.hidden = false;
-  const risk = tokens[cur.inversionRisk] || cur.inversionRisk || tokens.Moderate;
+  const riskEntry = INVERSION_LABELS[cur.inversionRisk] || INVERSION_LABELS.Moderate;
+  const risk = riskEntry[safeLang];
   const pbl = formatNumber(Math.round(Number(cur.pblMeters) || 0), lang);
   const wind = formatNumber(Number(cur.windSpeed10mMs || 0), lang, 1);
   const vc = formatNumber(Math.round(Number(cur.ventilationCoefficient) || 0), lang);
@@ -225,6 +246,12 @@ function renderInversionAlert(refs, cur, lang) {
   setText(refs['inversion-body'], body);
 }
 
+/**
+ * Update the hero NAQI severity badge icon, class, category, and GRAP stage.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any>} cur
+ * @param {'en' | 'hi'} lang
+ */
 function updateSeverityBadge(refs, cur, lang) {
   const badge = refs['hero-band-badge'];
   if (!badge) {
@@ -238,12 +265,19 @@ function updateSeverityBadge(refs, cur, lang) {
   if (refs['hero-band-icon']) {
     refs['hero-band-icon'].replaceChildren(createSeverityIconSvg(band));
   }
-  const cat = lang === 'hi' ? cur.categoryHi || cur.category : cur.category;
-  const grapTokens = TOKEN_LABELS[lang === 'hi' ? 'hi' : 'en'].grap;
-  const stage = cur.grapStage ? (grapTokens[cur.grapStage] || cur.grapStage) : null;
+  const safeLang = lang === 'hi' ? 'hi' : 'en';
+  const cat = safeLang === 'hi' ? cur.categoryHi || cur.category : cur.category;
+  const stage = cur.grapStage ? (GRAP_LABELS[safeLang][cur.grapStage] || cur.grapStage) : null;
   setText(refs['hero-band-text'], stage ? `${cat} · ${stage}` : cat);
 }
 
+/**
+ * Render hero city title, NAQI value, pollutant breakdown, calibration note, and attributions.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any>} snapshot
+ * @param {Record<string, any>} cur
+ * @param {'en' | 'hi'} lang
+ */
 function renderHeroMetrics(refs, snapshot, cur, lang) {
   setText(refs['hero-source-tier'], localizeSourceTier(snapshot.sourceTier, Boolean(snapshot.stale), lang));
   setText(refs['hero-location-city'], snapshot.location?.city || 'Delhi');
@@ -261,6 +295,13 @@ function renderHeroMetrics(refs, snapshot, cur, lang) {
   setText(refs['footer-attribution'], attrText);
 }
 
+/**
+ * Render tomorrow's airing slot row when provided by multi-day forecast.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any> | null | undefined} tomorrow
+ * @param {Record<string, string>} confTokens
+ * @param {'en' | 'hi'} lang
+ */
 function renderTomorrowWindowRow(refs, tomorrow, confTokens, lang) {
   const tomorrowRow = refs['tomorrow-window-row'];
   if (!tomorrowRow) {
@@ -278,6 +319,12 @@ function renderTomorrowWindowRow(refs, tomorrow, confTokens, lang) {
   setText(refs['tomorrow-window-label'], `${tomorrow.label} (~${tomAvg} µg/m³${suffix})`);
 }
 
+/**
+ * Render the Best Daytime Ventilation Window KPI card.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any>} snapshot
+ * @param {'en' | 'hi'} lang
+ */
 function renderVentCard(refs, snapshot, lang) {
   const win = snapshot.ventilationWindow || {};
   const peak = snapshot.peakSmogWindow || {};
@@ -292,6 +339,13 @@ function renderVentCard(refs, snapshot, lang) {
   renderTomorrowWindowRow(refs, snapshot.tomorrowWindow, confTokens, lang);
 }
 
+/**
+ * Render the What Changed Today KPI card with diurnal swing and PBL/wind/VC metrics.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any>} snapshot
+ * @param {Record<string, any>} cur
+ * @param {'en' | 'hi'} lang
+ */
 function renderChangedCard(refs, snapshot, cur, lang) {
   const changed = snapshot.whatChangedToday || {};
   const isHi = lang === 'hi';
@@ -324,6 +378,12 @@ export function renderLocationAndTelemetry(refs, snapshot, lang) {
   renderHourlyDataTable(refs['pm25-table-body'], snapshot, lang);
 }
 
+/**
+ * Format the room-size CADR adequacy badge text beneath the room volume slider.
+ * @param {Record<string, any> | null | undefined} box
+ * @param {'en' | 'hi'} lang
+ * @returns {string}
+ */
 function formatCadrGateText(box, lang) {
   const isHi = lang === 'hi';
   if (!box) {
@@ -339,6 +399,12 @@ function formatCadrGateText(box, lang) {
   return map[box.roomSizeGate] || '';
 }
 
+/**
+ * Format localized room volume and approximate square-footage label.
+ * @param {number} vol
+ * @param {'en' | 'hi'} lang
+ * @returns {string}
+ */
 function formatRoomVolumeLabel(vol, lang) {
   const isHi = lang === 'hi';
   const vNum = Number(vol) || 36;
@@ -349,6 +415,12 @@ function formatRoomVolumeLabel(vol, lang) {
   return isHi ? `${formatNumber(vNum, lang)} m³ (~${formatNumber(approxSqFt, lang)} वर्ग फुट)` : `${formatNumber(vNum, lang)} m³ (~${formatNumber(approxSqFt, lang)} sq ft)`;
 }
 
+/**
+ * Populate the RWA / neighbourhood scale multiplier table rows.
+ * @param {HTMLElement | null} tbody
+ * @param {readonly Record<string, any>[] | undefined} multipliers
+ * @param {'en' | 'hi'} lang
+ */
 function renderMultipliersTable(tbody, multipliers, lang) {
   if (!tbody || !Array.isArray(multipliers)) {
     return;
@@ -365,6 +437,13 @@ function renderMultipliersTable(tbody, multipliers, lang) {
   tbody.replaceChildren(...rows);
 }
 
+/**
+ * Render the expandable Show-the-Math equations and unit transparency notes.
+ * @param {HTMLElement | null} container
+ * @param {Record<string, any> | null | undefined} impact
+ * @param {Record<string, any> | null | undefined} snapshot
+ * @param {'en' | 'hi'} lang
+ */
 function renderMathBody(container, impact, snapshot, lang) {
   if (!container || !impact) {
     return;
@@ -391,6 +470,13 @@ function renderMathBody(container, impact, snapshot, lang) {
   container.replaceChildren(...lines.map((line) => el('p', null, line)));
 }
 
+/**
+ * Render the Impact & Math panel dose bar, cigarette equivalence, indoor box card, and equations.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any>} impact
+ * @param {Record<string, any>} snapshot
+ * @param {'en' | 'hi'} lang
+ */
 function renderDoseAndBoxCards(refs, impact, snapshot, lang) {
   const isHi = lang === 'hi';
   const dose = impact.dose || {};
@@ -413,6 +499,12 @@ function renderDoseAndBoxCards(refs, impact, snapshot, lang) {
   renderMathBody(refs['math-details-body'], impact, snapshot, lang);
 }
 
+/**
+ * Show or hide the infant mask safety warning banner when infant profile is active.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any>} impact
+ * @param {Record<string, any>} household
+ */
 function updateInfantSafetyVisibility(refs, impact, household) {
   const banner = refs['infant-mask-warning'];
   if (!banner) {
@@ -422,6 +514,12 @@ function updateInfantSafetyVisibility(refs, impact, household) {
   banner.hidden = !hasInfant;
 }
 
+/**
+ * Format the avoided dose percentage and microgram reduction KPI text.
+ * @param {Record<string, any>} dose
+ * @param {'en' | 'hi'} lang
+ * @returns {string}
+ */
 function formatReducedDoseText(dose, lang) {
   const reducedPct = Number(dose.percentReduced) || 0;
   const pctStr = reducedPct > 0 ? `-${formatNumber(reducedPct, lang)}%` : `${formatNumber(0, lang)}%`;
@@ -470,6 +568,13 @@ export function renderSimulatorReadout(refs, impact, household, snapshot, lang) 
   renderDoseAndBoxCards(refs, impact, snapshot, lang);
 }
 
+/**
+ * Update an existing anchor card in place without recreating its focused checkbox node.
+ * @param {Element} card
+ * @param {Record<string, any>} item
+ * @param {boolean} checked
+ * @param {Record<string, unknown>} dict
+ */
 function updateAnchorCardInPlace(card, item, checked, dict) {
   const checkbox = card.querySelector('input[type="checkbox"]');
   if (checkbox) {
@@ -484,7 +589,16 @@ function updateAnchorCardInPlace(card, item, checked, dict) {
   }
 }
 
-function buildAnchorCard(item, checked, dict, onToggleCheck) {
+/**
+ * Build a routine anchor card element with an accessible completion checkbox.
+ * @param {Record<string, any>} item
+ * @param {boolean} checked
+ * @param {Record<string, unknown>} dict
+ * @param {(anchorId: string, checked: boolean) => void} onToggleCheck
+ * @param {AbortSignal | null} [signal]
+ * @returns {HTMLElement}
+ */
+function buildAnchorCard(item, checked, dict, onToggleCheck, signal = null) {
   const card = el('article', 'anchor-card');
   card.dataset.anchorId = item.id;
   const head = el('div', 'anchor-header');
@@ -493,7 +607,7 @@ function buildAnchorCard(item, checked, dict, onToggleCheck) {
   checkbox.type = 'checkbox';
   checkbox.dataset.anchorId = item.id;
   checkbox.checked = checked;
-  checkbox.addEventListener('change', () => onToggleCheck(item.id, checkbox.checked));
+  checkbox.addEventListener('change', () => onToggleCheck(item.id, checkbox.checked), signal ? { signal } : undefined);
   checkLabel.append(checkbox, el('span', 'anchor-title-text', `${item.title} (${dict.anchorDoneLabel})`));
 
   head.append(checkLabel, el('span', 'status-pill tabular-nums', item.timeWindow));
@@ -507,7 +621,26 @@ function buildAnchorCard(item, checked, dict, onToggleCheck) {
   return card;
 }
 
-function renderAnchors(refs, anchors, checklist, lang, onToggleCheck) {
+/**
+ * Check whether rendered anchor cards already match the incoming anchor IDs in order.
+ * @param {readonly Element[]} existing
+ * @param {readonly Record<string, any>[]} list
+ * @returns {boolean}
+ */
+function anchorsMatchOrder(existing, list) {
+  return existing.length === list.length && list.every((item, idx) => existing[idx]?.dataset?.anchorId === item.id);
+}
+
+/**
+ * Render or incrementally update the 3-anchor daily routine list while preserving focus.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {readonly Record<string, any>[] | undefined} anchors
+ * @param {Record<string, boolean>} checklist
+ * @param {'en' | 'hi'} lang
+ * @param {(anchorId: string, checked: boolean) => void} onToggleCheck
+ * @param {AbortSignal | null} [signal]
+ */
+function renderAnchors(refs, anchors, checklist, lang, onToggleCheck, signal = null) {
   const container = refs['routine-anchors'];
   if (!container) {
     return;
@@ -515,11 +648,8 @@ function renderAnchors(refs, anchors, checklist, lang, onToggleCheck) {
   const dict = getStrings(lang);
   const list = anchors || [];
   const existing = Array.from(container.children);
-  const sameOrder =
-    existing.length === list.length &&
-    list.every((item, idx) => existing[idx]?.dataset?.anchorId === item.id);
 
-  if (sameOrder) {
+  if (anchorsMatchOrder(existing, list)) {
     for (const [idx, item] of list.entries()) {
       updateAnchorCardInPlace(existing[idx], item, Boolean(checklist[item.id]), dict);
     }
@@ -528,13 +658,19 @@ function renderAnchors(refs, anchors, checklist, lang, onToggleCheck) {
 
   const activeEl = container.ownerDocument?.activeElement;
   const focusedAnchorId = activeEl && container.contains(activeEl) ? activeEl.dataset?.anchorId : null;
-  const cards = list.map((item) => buildAnchorCard(item, Boolean(checklist[item.id]), dict, onToggleCheck));
+  const cards = list.map((item) => buildAnchorCard(item, Boolean(checklist[item.id]), dict, onToggleCheck, signal));
   container.replaceChildren(...cards);
   if (focusedAnchorId) {
     container.querySelector(`input[data-anchor-id="${focusedAnchorId}"]`)?.focus();
   }
 }
 
+/**
+ * Render member-specific mask, outdoor timing, and priority action cards.
+ * @param {HTMLElement | null} container
+ * @param {readonly Record<string, any>[] | undefined} list
+ * @param {'en' | 'hi'} lang
+ */
 function renderProfileGuidance(container, list, lang) {
   if (!container) {
     return;
@@ -553,6 +689,12 @@ function renderProfileGuidance(container, list, lang) {
   container.replaceChildren(...cards);
 }
 
+/**
+ * Render budget-tiered indoor air interventions and smog myth-buster cards.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any>} plan
+ * @param {'en' | 'hi'} lang
+ */
 function renderIaqAndMyths(refs, plan, lang) {
   const dict = getStrings(lang);
   const hacks = plan.iaqHacks || {};
@@ -586,6 +728,11 @@ function renderIaqAndMyths(refs, plan, lang) {
   }
 }
 
+/**
+ * Render the medical red-flag alert banner and emergency symptom list when active.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any> | null | undefined} flag
+ */
 function renderMedicalRedFlag(refs, flag) {
   const banner = refs['medical-red-flag-banner'];
   if (!banner) {
@@ -605,6 +752,13 @@ function renderMedicalRedFlag(refs, flag) {
   }
 }
 
+/**
+ * Populate the print-only Fridge Sheet summary, routine anchors, and safety note.
+ * @param {Record<string, HTMLElement | null>} refs
+ * @param {Record<string, any>} snapshot
+ * @param {Record<string, any>} plan
+ * @param {'en' | 'hi'} lang
+ */
 function renderPrintSheet(refs, snapshot, plan, lang) {
   const city = snapshot?.location?.city || (lang === 'hi' ? 'भारत' : 'India');
   const title = lang === 'hi' ? `वायुमित्र फ्रिज कार्य शीट — ${city}` : `VayuMitra Fridge Sheet — ${city}`;
@@ -619,6 +773,13 @@ function renderPrintSheet(refs, snapshot, plan, lang) {
   setText(refs['print-sheet-safety'], plan.medicalRedFlag?.active ? plan.medicalRedFlag.guidance : '');
 }
 
+/**
+ * Resolve the localized source pill label for the active action plan.
+ * @param {Record<string, unknown>} dict
+ * @param {Record<string, any>} state
+ * @param {'en' | 'hi'} lang
+ * @returns {unknown}
+ */
 function resolvePlanBadgeLabel(dict, state, lang) {
   if (state.plan?.lang === lang && state.planSource === 'gemini') {
     return dict.sourceGemini;
@@ -634,8 +795,9 @@ function resolvePlanBadgeLabel(dict, state, lang) {
  * @param {Record<string, HTMLElement | null>} refs
  * @param {Record<string, unknown>} state
  * @param {(anchorId: string, checked: boolean) => void} onToggleCheck
+ * @param {AbortSignal | null} [signal]
  */
-export function renderPlanSections(refs, state, onToggleCheck) {
+export function renderPlanSections(refs, state, onToggleCheck, signal = null) {
   const lang = state.lang === 'hi' ? 'hi' : 'en';
   const dict = getStrings(lang);
   const plan = state.plan?.lang === lang
@@ -651,7 +813,7 @@ export function renderPlanSections(refs, state, onToggleCheck) {
   setText(refs['plan-headline'], plan.headlinePlainEnglish || '');
   renderMedicalRedFlag(refs, plan.medicalRedFlag);
 
-  renderAnchors(refs, plan.threeAnchorRoutine, state.checklist || {}, lang, onToggleCheck);
+  renderAnchors(refs, plan.threeAnchorRoutine, state.checklist || {}, lang, onToggleCheck, signal);
   renderProfileGuidance(refs['profile-guidance-list'], plan.profileGuidance, lang);
   renderIaqAndMyths(refs, plan, lang);
 
@@ -663,6 +825,11 @@ export function renderPlanSections(refs, state, onToggleCheck) {
   renderPrintSheet(refs, state.snapshot, plan, lang);
 }
 
+/**
+ * Build a single user or assistant chat bubble element safely via textContent.
+ * @param {{ role?: string, text?: string, safetyNotice?: string, meta?: string }} msg
+ * @returns {HTMLElement}
+ */
 function buildChatBubble(msg) {
   const isUser = msg.role === 'user';
   const bubble = el('div', isUser ? 'chat-msg chat-msg-user' : 'chat-msg chat-msg-assistant');
@@ -676,7 +843,15 @@ function buildChatBubble(msg) {
   return bubble;
 }
 
-function renderQuickChips(container, quickChips, lang, onQuickChip) {
+/**
+ * Render localized quick-ask prompt buttons when language changes.
+ * @param {HTMLElement | null} container
+ * @param {readonly string[] | undefined} quickChips
+ * @param {'en' | 'hi'} lang
+ * @param {(question: string) => void} onQuickChip
+ * @param {AbortSignal | null} [signal]
+ */
+function renderQuickChips(container, quickChips, lang, onQuickChip, signal = null) {
   if (!container || container.dataset.lang === lang) {
     return;
   }
@@ -684,12 +859,18 @@ function renderQuickChips(container, quickChips, lang, onQuickChip) {
   const chips = (quickChips || []).map((q) => {
     const btn = el('button', 'quick-chip-btn', q);
     btn.type = 'button';
-    btn.addEventListener('click', () => onQuickChip(q));
+    btn.addEventListener('click', () => onQuickChip(q), signal ? { signal } : undefined);
     return btn;
   });
   container.replaceChildren(...chips);
 }
 
+/**
+ * Incrementally append newly added copilot messages or rebuild on language change.
+ * @param {HTMLElement | null} msgBox
+ * @param {readonly Record<string, any>[]} messages
+ * @param {'en' | 'hi'} lang
+ */
 function syncCopilotMessages(msgBox, messages, lang) {
   if (!msgBox) {
     return;
@@ -723,8 +904,9 @@ function syncCopilotMessages(msgBox, messages, lang) {
  * @param {Record<string, unknown>} snapshot
  * @param {'en' | 'hi'} lang
  * @param {(question: string) => void} onQuickChip
+ * @param {AbortSignal | null} [signal]
  */
-export function renderCopilotPanel(refs, messages, snapshot, lang, onQuickChip) {
+export function renderCopilotPanel(refs, messages, snapshot, lang, onQuickChip, signal = null) {
   const dict = getStrings(lang);
   const city = snapshot?.location?.city || '';
   const naqi = snapshot?.current?.naqi;
@@ -732,10 +914,15 @@ export function renderCopilotPanel(refs, messages, snapshot, lang, onQuickChip) 
   const win = snapshot?.ventilationWindow?.label || '';
   setText(refs['copilot-grounded-meta'], `${city} · NAQI ${naqiText} · ${win}`);
 
-  renderQuickChips(refs['copilot-quick-chips'], dict.quickChips, lang, onQuickChip);
+  renderQuickChips(refs['copilot-quick-chips'], dict.quickChips, lang, onQuickChip, signal);
   syncCopilotMessages(refs['copilot-messages'], messages, lang);
 }
 
+/**
+ * Escape RFC 5545 iCalendar property text values.
+ * @param {string} text
+ * @returns {string}
+ */
 function escapeIcsText(text) {
   return String(text || '')
     .replace(/[\r\n]+/g, ' ')
@@ -744,13 +931,24 @@ function escapeIcsText(text) {
     .replace(/,/g, '\\,');
 }
 
+/**
+ * Convert an IST date string and fractional IST hour into a UTC iCalendar timestamp.
+ * @param {string} dateStr
+ * @param {number} istHourFloat
+ * @returns {string}
+ */
 function istHourToUtcStamp(dateStr, istHourFloat) {
   const [y, m, d] = dateStr.split('-').map(Number);
-  const totalMins = Math.round(istHourFloat * 60) - 330;
+  const totalMins = Math.round(istHourFloat * 60) - IST_OFFSET_MINUTES;
   const dt = new Date(Date.UTC(y, m - 1, d, 0, totalMins, 0));
   return dt.toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
 }
 
+/**
+ * Resolve ventilation event start and end hours in IST, handling midnight rollover.
+ * @param {Record<string, any> | null | undefined} win
+ * @returns {{ startHr: number, endHr: number }}
+ */
 function resolveVentIcsHours(win) {
   const rawStart = Number(win?.startHour);
   const startHr = Number.isFinite(rawStart) ? rawStart : 13;
@@ -760,6 +958,15 @@ function resolveVentIcsHours(win) {
   return { startHr, endHr };
 }
 
+/**
+ * Build localized iCalendar summary, description, and end hour for the daytime ventilation event.
+ * @param {Record<string, any>} win
+ * @param {string} city
+ * @param {number} startHr
+ * @param {number} endHr
+ * @param {boolean} isHi
+ * @returns {{ endHr: number, summary: string, description: string }}
+ */
 function buildVentEventMeta(win, city, startHr, endHr, isHi) {
   if (win.confidence === 'avoid') {
     return {

@@ -101,7 +101,33 @@ describe('server/app.js & api/index.js — HTTP Contracts, Security Headers & Ab
         assert.equal(actual, value, `Header mismatch for ${key}`);
       }
     }
-    assert.doesNotMatch(res.headers.get('content-security-policy'), /unsafe-inline/);
+
+    // Reverse direction (Express Helmet -> vercel.json) & required hardened headers/directives
+    const vercelMap = new Map(rootRule.headers.map((h) => [h.key.toLowerCase(), h.value]));
+    const requiredSecurityHeaders = [
+      'content-security-policy',
+      'cross-origin-opener-policy',
+      'cross-origin-resource-policy',
+      'origin-agent-cluster',
+      'x-download-options',
+      'x-dns-prefetch-control',
+      'x-permitted-cross-domain-policies',
+      'x-content-type-options',
+      'x-frame-options',
+      'referrer-policy',
+      'permissions-policy',
+      'strict-transport-security'
+    ];
+    for (const headerKey of requiredSecurityHeaders) {
+      assert.ok(vercelMap.has(headerKey), `vercel.json missing ${headerKey}`);
+      assert.ok(res.headers.get(headerKey), `Express missing ${headerKey}`);
+    }
+    const csp = res.headers.get('content-security-policy');
+    for (const directive of ["font-src 'none'", "media-src 'none'", "worker-src 'none'", "manifest-src 'none'"]) {
+      assert.ok(csp.includes(directive), `CSP missing ${directive}`);
+      assert.ok(vercelMap.get('content-security-policy').includes(directive), `vercel.json CSP missing ${directive}`);
+    }
+    assert.doesNotMatch(csp, /unsafe-inline/);
 
     const body = await res.json();
     assert.equal(body.status, 'ok');
@@ -275,7 +301,22 @@ describe('server/app.js & api/index.js — HTTP Contracts, Security Headers & Ab
       body: '{invalid'
     });
     assert.equal(badJson.status, 400);
+    assert.equal(badJson.headers.get('cache-control'), 'no-store');
     assert.equal((await badJson.json()).error.code, 'INVALID_JSON');
+
+    const nonJsonPlan = await fetch(`${baseUrl}/api/plan`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'preset=delhi-severe'
+    });
+    assert.equal(nonJsonPlan.status, 400);
+    assert.equal(nonJsonPlan.headers.get('cache-control'), 'no-store');
+    assert.equal((await nonJsonPlan.json()).error.code, 'INVALID_REQUEST');
+
+    const dupQuery = await fetch(`${baseUrl}/api/aqi?city=Delhi&city=Mumbai`);
+    assert.equal(dupQuery.status, 400);
+    assert.equal(dupQuery.headers.get('cache-control'), 'no-store');
+    assert.equal((await dupQuery.json()).error.code, 'INVALID_QUERY');
 
     const oversized = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
@@ -283,24 +324,38 @@ describe('server/app.js & api/index.js — HTTP Contracts, Security Headers & Ab
       body: JSON.stringify({ message: 'x'.repeat(20_000) })
     });
     assert.equal(oversized.status, 413);
+    assert.equal(oversized.headers.get('cache-control'), 'no-store');
     assert.equal((await oversized.json()).error.code, 'PAYLOAD_TOO_LARGE');
 
     const notFound = await fetch(`${baseUrl}/api/unknown`);
     assert.equal(notFound.status, 404);
+    assert.equal(notFound.headers.get('cache-control'), 'no-store');
 
-    // Secret masking on internal 500
+    // Secret masking on internal 500 & 503 GEOCODER_UNAVAILABLE Cache-Control: no-store
     const leakyApp = createApp({
       env: { GEMINI_API_KEY: 'secret-leak-token-999' },
       airQualityService: {
-        getAirQuality: async () => {
+        getAirQuality: async (q) => {
+          if (q.city === 'OutageCity') {
+            const geoErr = new Error('Geocoding service temporarily unavailable');
+            geoErr.statusCode = 503;
+            geoErr.code = 'GEOCODER_UNAVAILABLE';
+            throw geoErr;
+          }
           throw new Error('upstream boom GEMINI_API_KEY=secret-leak-token-999');
         }
       }
     });
     const leakyStarted = await listenEphemeral(leakyApp);
     try {
+      const geoRes = await fetch(`${leakyStarted.baseUrl}/api/aqi?city=OutageCity`);
+      assert.equal(geoRes.status, 503);
+      assert.equal(geoRes.headers.get('cache-control'), 'no-store');
+      assert.equal((await geoRes.json()).error.code, 'GEOCODER_UNAVAILABLE');
+
       const errRes = await fetch(`${leakyStarted.baseUrl}/api/aqi?preset=delhi-severe`);
       assert.equal(errRes.status, 500);
+      assert.equal(errRes.headers.get('cache-control'), 'no-store');
       const errJson = await errRes.json();
       assert.equal(errJson.error.code, 'INTERNAL_ERROR');
       assert.doesNotMatch(JSON.stringify(errJson), /secret-leak-token-999/);
@@ -338,6 +393,7 @@ describe('server/app.js & api/index.js — HTTP Contracts, Security Headers & Ab
         body: JSON.stringify({ message: 'Hello again?' })
       });
       assert.equal(third.status, 429);
+      assert.equal(third.headers.get('cache-control'), 'no-store');
       assert.ok(Number(third.headers.get('retry-after')) >= 1);
       const body = await third.json();
       assert.equal(body.error.code, 'RATE_LIMITED');

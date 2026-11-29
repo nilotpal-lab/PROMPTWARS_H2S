@@ -8,6 +8,11 @@ const CONTROLLERS = {
   chat: null
 };
 
+/**
+ * Abort any in-flight request for the given channel and return a fresh AbortSignal.
+ * @param {'aqi' | 'plan' | 'chat'} channel
+ * @returns {AbortSignal}
+ */
 function startRequestSignal(channel) {
   if (CONTROLLERS[channel]) {
     CONTROLLERS[channel].abort();
@@ -17,6 +22,11 @@ function startRequestSignal(channel) {
   return controller.signal;
 }
 
+/**
+ * Parse a fetch Response as JSON, enforcing ok status and object payload shape.
+ * @param {Response} res
+ * @returns {Promise<Record<string, unknown>>}
+ */
 async function parseJsonResponse(res) {
   let data = null;
   try {
@@ -39,6 +49,11 @@ async function parseJsonResponse(res) {
   return data;
 }
 
+/**
+ * Return true when an error represents an aborted fetch request.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
 export function isAbortError(err) {
   return Boolean(err && err.name === 'AbortError');
 }

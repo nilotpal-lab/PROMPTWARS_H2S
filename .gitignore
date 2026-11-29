@@ -9,6 +9,7 @@ node_modules/
 *.log
 .taste-skill/
 shots/
+coverage/
 
 # OS specific files
 .DS_Store
