@@ -100,6 +100,15 @@ function pickClosestPresetId(lat, lon) {
 }
 
 /**
+ * Compute integer IST hour (0..23) from UTC epoch milliseconds.
+ * @param {number} epochMs
+ * @returns {number}
+ */
+function getCurrentIstHour(epochMs) {
+  return new Date(epochMs + 330 * 60 * 1000).getUTCHours();
+}
+
+/**
  * Format current IST hour key (YYYY-MM-DDTHH:00) for Open-Meteo Asia/Kolkata series alignment.
  * @param {number} epochMs
  * @returns {string}
@@ -714,18 +723,25 @@ export function createAirQualityService(deps = {}) {
     };
   }
 
+  function buildSnapshotSeriesArgs(payload, epochMs) {
+    if (payload.hourly48h) {
+      return { hourly48h: payload.hourly48h };
+    }
+    if (payload.hourly24h) {
+      return { hourly24h: payload.hourly24h };
+    }
+    return { currentHourIst: getCurrentIstHour(epochMs) };
+  }
+
   function assembleResponse(payload, query, target) {
-    const resolvedCity = target?.city ?? payload.city;
-    const resolvedLat = target?.lat ?? payload.lat;
-    const resolvedLon = target?.lon ?? payload.lon;
     const hasUserCal = query.calibratedPm25 !== undefined || query.calibratedAqi !== undefined;
     const snapshot = buildAirQualitySnapshot({
-      city: resolvedCity,
-      lat: resolvedLat,
-      lon: resolvedLon,
+      city: target?.city ?? payload.city,
+      lat: target?.lat ?? payload.lat,
+      lon: target?.lon ?? payload.lon,
       presetId: payload.presetId,
       source: payload.source,
-      ...(payload.hourly48h ? { hourly48h: payload.hourly48h } : { hourly24h: payload.hourly24h }),
+      ...buildSnapshotSeriesArgs(payload, now()),
       yesterday: query.yesterday ?? payload.yesterday ?? null,
       ...(hasUserCal
         ? {
@@ -757,7 +773,6 @@ export function createAirQualityService(deps = {}) {
   function buildPresetPayload(presetId, overrides = {}) {
     const preset = SCENARIO_PRESETS[presetId] ?? SCENARIO_PRESETS['delhi-severe'];
     return {
-      hourly24h: preset.hourly24h,
       city: overrides.city ?? preset.city,
       lat: overrides.lat ?? preset.lat,
       lon: overrides.lon ?? preset.lon,

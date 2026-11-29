@@ -549,6 +549,9 @@ function bindSimulatorEvents(doc, handler) {
   if (!form) {
     return;
   }
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+  });
   form.addEventListener('input', (event) => {
     if (['range', 'number', 'text'].includes(event.target?.type)) {
       handler(event);
@@ -573,6 +576,15 @@ function clearTransientNotices(refs, state, setStatus) {
   } else {
     setStatus('', false);
   }
+}
+
+function shouldAdoptPlanSnapshot(currentSnap, planSnap) {
+  if (!planSnap?.current || (planSnap.stale && !currentSnap?.stale)) {
+    return false;
+  }
+  const prev = currentSnap?.current || {};
+  const next = planSnap.current;
+  return next.istHour !== prev.istHour || next.naqi !== prev.naqi || next.pm25 !== prev.pm25;
 }
 
 function buildDeterministicPlanForState(state) {
@@ -643,6 +655,13 @@ export function initApp(doc = document) {
   };
 
   const applySyncPlanSuccess = (res, dict) => {
+    if (shouldAdoptPlanSnapshot(state.snapshot, res?.snapshot)) {
+      state.snapshot = res.snapshot;
+      state.impact = computeImpactMirror(res.snapshot.current.pm25, state.household);
+      renderTelemetrySection();
+      renderSimulatorSection();
+      renderCopilotSection();
+    }
     if (res?.plan) {
       state.plan = res.plan;
       state.planSource = res.source === 'gemini' ? 'gemini' : 'fallback';
@@ -672,6 +691,7 @@ export function initApp(doc = document) {
 
   const refreshAqiAndPlan = async (pendingQuery = state.query, onSuccess = null) => {
     const dict = getStrings(state.lang);
+    window.clearTimeout(planDebounceTimer);
     setStatus(String(dict.loadingStatus), false);
     try {
       const snap = await fetchAqiSnapshot({ ...pendingQuery, lang: state.lang });

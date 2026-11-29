@@ -246,7 +246,7 @@
             </svg>
           </div>
 
-          <div id="pm25-table-wrap" class="table-wrap" hidden>
+          <div id="pm25-table-wrap" class="table-wrap" role="region" aria-labelledby="pm25-table-caption" tabindex="0" hidden>
             <table id="pm25-data-table" class="data-table">
               <caption id="pm25-table-caption" data-i18n="tableCaption">24-hour forecast readings (IST), mixing height, and CPCB NAQI category</caption>
               <thead>
@@ -506,9 +506,9 @@
           </div>
 
           <h3 class="subsection-title" data-i18n="multiplierHeading">RWA / Neighbourhood Scale Multiplier</h3>
-          <div class="table-wrap">
+          <div class="table-wrap" role="region" aria-labelledby="multiplier-table-caption" tabindex="0">
             <table class="data-table" id="community-multipliers-table">
-              <caption data-i18n="multiplierCaption">Weekly collective impact if 100, 500, or 1,000 households adopt these actions</caption>
+              <caption id="multiplier-table-caption" data-i18n="multiplierCaption">Weekly collective impact if 100, 500, or 1,000 households adopt these actions</caption>
               <thead>
                 <tr>
                   <th scope="col" data-i18n="colHouseholds">Households</th>
@@ -584,17 +584,17 @@
 
   <dialog id="copilot-dialog" class="copilot-dialog" aria-labelledby="copilot-title">
     <div class="copilot-shell">
-      <header class="copilot-header">
+      <div class="copilot-header">
         <div>
           <h2 id="copilot-title" class="copilot-title" data-i18n="copilotTitle">Ask VayuMitra</h2>
           <p class="copilot-subtitle tabular-nums" id="copilot-grounded-meta"></p>
         </div>
         <button type="button" class="btn btn-secondary close-dialog-btn" id="close-copilot-btn" data-i18n="closeBtn">Close</button>
-      </header>
+      </div>
 
       <div class="quick-chips" id="copilot-quick-chips" role="group" aria-label="Suggested questions" data-i18n-aria="quickChipsAria"></div>
 
-      <div id="copilot-messages" class="copilot-messages" aria-live="polite" aria-relevant="additions text"></div>
+      <div id="copilot-messages" class="copilot-messages" role="region" aria-label="Conversation messages" data-i18n-aria="copilotMessagesAria" tabindex="0" aria-live="polite" aria-relevant="additions text"></div>
 
       <p id="copilot-status" class="status-line copilot-status" role="status" aria-live="polite"></p>
 

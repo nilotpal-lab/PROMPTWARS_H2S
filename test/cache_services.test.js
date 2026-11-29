@@ -230,7 +230,7 @@ describe('server/httpClient.js — SSRF Guards, Byte Cap & Secret Redaction', ()
 });
 
 describe('server/airQualityService.js — Parallel Fan-out, Normalization & Fallback Degradation', () => {
-  it('returns curated presets immediately without outbound fetch', async () => {
+  it('returns curated presets immediately without outbound fetch and anchors to current IST hour', async () => {
     let called = 0;
     const svc = createAirQualityService({
       fetchImpl: async () => {
@@ -245,6 +245,41 @@ describe('server/airQualityService.js — Parallel Fan-out, Normalization & Fall
     assert.equal(res.calibration.applied, true);
     assert.ok(res.ventilationWindow.avgNaqi >= 0);
     assert.ok(res.regionalContext.fireAlert);
+
+    for (const presetId of ['delhi-severe', 'igp-very-poor', 'coastal-moderate']) {
+      const serverSnap = await svc.getAirQuality({ preset: presetId });
+      const clientSnap = buildAirQualitySnapshot({ presetId });
+      assert.equal(serverSnap.current.istHour, clientSnap.current.istHour);
+      assert.equal(serverSnap.current.pm25, clientSnap.current.pm25);
+      assert.equal(serverSnap.current.naqi, clientSnap.current.naqi);
+      assert.equal(serverSnap.current.category, clientSnap.current.category);
+      assert.equal(serverSnap.ventilationWindow.label, clientSnap.ventilationWindow.label);
+      assert.equal(serverSnap.location.presetId, clientSnap.location.presetId);
+    }
+
+    // Injected clock anchors both presets and fallback-preset to active IST hour (never stuck on 00:00 IST)
+    for (const [isoTime, expectedHour] of [
+      ['2026-11-25T08:15:00+05:30', 8],
+      ['2026-11-25T21:16:00+05:30', 21]
+    ]) {
+      const fixedClock = new Date(isoTime).getTime();
+      const timedSvc = createAirQualityService({
+        now: () => fixedClock,
+        fetchImpl: async () => {
+          throw new Error('offline');
+        }
+      });
+      const timedPreset = await timedSvc.getAirQuality({ preset: 'delhi-severe' });
+      const expectedDelhi = buildAirQualitySnapshot({ presetId: 'delhi-severe', currentHourIst: expectedHour });
+      assert.equal(timedPreset.current.istHour, expectedHour);
+      assert.equal(timedPreset.current.naqi, expectedDelhi.current.naqi);
+      assert.equal(timedPreset.current.pm25, expectedDelhi.current.pm25);
+
+      const timedFallback = await timedSvc.getAirQuality({ lat: 28.61, lon: 77.21 });
+      assert.equal(timedFallback.sourceTier, 'fallback-preset');
+      assert.equal(timedFallback.current.istHour, expectedHour);
+      assert.equal(timedFallback.current.naqi, expectedDelhi.current.naqi);
+    }
   });
 
   it('fans out Open-Meteo + WAQI + CPCB + FIRMS, normalizes units, prioritizes CPCB > WAQI, and skips FIRMS outside IGP', async () => {

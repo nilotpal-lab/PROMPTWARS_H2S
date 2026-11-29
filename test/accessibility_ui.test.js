@@ -443,11 +443,30 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
 
         const toggleBtn = doc.getElementById('toggle-table-btn');
         const tableWrap = doc.getElementById('pm25-table-wrap');
+        assert.equal(tableWrap.getAttribute('tabindex'), '0');
+        assert.equal(tableWrap.getAttribute('role'), 'region');
+        assert.equal(tableWrap.getAttribute('aria-labelledby'), 'pm25-table-caption');
+        assert.ok(doc.getElementById('pm25-table-caption').textContent.trim().length > 0);
+        const multWrap = doc.getElementById('community-multipliers-table').closest('.table-wrap');
+        assert.equal(multWrap.getAttribute('tabindex'), '0');
+        assert.equal(multWrap.getAttribute('role'), 'region');
+        assert.equal(multWrap.getAttribute('aria-labelledby'), 'multiplier-table-caption');
+        assert.ok(doc.getElementById('multiplier-table-caption').textContent.trim().length > 0);
+        const copilotMessagesEl = doc.getElementById('copilot-messages');
+        assert.equal(copilotMessagesEl.getAttribute('tabindex'), '0');
+        assert.equal(copilotMessagesEl.getAttribute('role'), 'region');
+        assert.ok(copilotMessagesEl.getAttribute('aria-label').trim().length > 0);
+
         assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false');
         toggleBtn.click();
         assert.equal(toggleBtn.getAttribute('aria-expanded'), 'true');
         assert.equal(tableWrap.hidden, false);
         assert.equal(toggleBtn.getAttribute('data-i18n'), 'hideTableBtn');
+
+        // Enter inside #simulator-form must call preventDefault() so page never reloads
+        const simSubmit = new dom.window.Event('submit', { bubbles: true, cancelable: true });
+        doc.getElementById('simulator-form').dispatchEvent(simSubmit);
+        assert.equal(simSubmit.defaultPrevented, true);
 
         const tabRoutine = doc.getElementById('tab-routine');
         const tabIaq = doc.getElementById('tab-iaq');
@@ -508,10 +527,21 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
         assert.equal(toggleBtn.textContent, 'डेटा तालिका छिपाएं');
         assert.equal(doc.getElementById('close-copilot-btn').hasAttribute('aria-label'), false);
         assert.match(doc.querySelector('#inversion-diagram-callouts li').textContent, /मिश्रण परत/);
+        assert.match(doc.getElementById('copilot-messages').getAttribute('aria-label'), /वार्तालाप/);
         const hiAxe = await axe.run(doc.documentElement, {
           rules: { 'color-contrast': { enabled: false } }
         });
         assert.deepEqual(hiAxe.violations, [], `axe HI violations: ${JSON.stringify(hiAxe.violations, null, 2)}`);
+
+        // Verify Sustainable Swaps tab & open Copilot dialog pass axe-core cleanly
+        doc.getElementById('tab-swaps').click();
+        assert.equal(doc.getElementById('panel-swaps').hidden, false);
+        openBtn.click();
+        const modalAxe = await axe.run(doc.documentElement, {
+          rules: { 'color-contrast': { enabled: false } }
+        });
+        assert.deepEqual(modalAxe.violations, [], `axe swaps+modal violations: ${JSON.stringify(modalAxe.violations, null, 2)}`);
+        dialog.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
 
         // Additional UI flows: avoid-confidence anchor2 + .ics, preset click, non-404 rollback, profile auto-resync, print/ics, quick chip, and WCAG CSS contrast
         const prevAnchorFetch = globalThis.fetch;
@@ -618,5 +648,49 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
       assert.ok(cr >= 4.5, `WCAG AA contrast < 4.5 for ${fgKey}/${bgKey}: ${cr.toFixed(2)}`);
     }
     assert.ok(ratio('#FFFFFF', tokens['--accent']) >= 4.5, 'Primary CTA button white-on-accent contrast must be >= 4.5');
+    assert.match(css, /\.table-wrap:focus-visible\s*\{[^}]*outline:/s);
+    assert.match(css, /\.copilot-messages:focus-visible\s*\{[^}]*outline:/s);
+  });
+
+  it('aligns telemetry, simulator impact & Ask VayuMitra metadata on /api/plan hour rollover without downgrading fresh telemetry to stale', async () => {
+    const dom = await loadFrontendDom();
+    const prevFetch = globalThis.fetch;
+
+    await withDomGlobals(dom, async () => {
+      const { initApp } = await import('../public/js/app.js');
+      const { generateDeterministicPlan } = await import('../lib/recommender.js');
+      const doc = dom.window.document;
+      const app = initApp(doc);
+
+      try {
+        const nextHour = (app.state.snapshot.current.istHour + 3) % 24;
+        const rolledSnap = { ...buildAirQualitySnapshot({ presetId: 'delhi-severe', currentHourIst: nextHour }), stale: false };
+        const rolledImpact = calculateHouseholdImpact({ ...app.state.household, outdoorPm25: rolledSnap.current.pm25 });
+        const rolledPlan = generateDeterministicPlan({ snapshot: rolledSnap, impact: rolledImpact, ...app.state.household, lang: 'en' });
+
+        globalThis.fetch = async () => new Response(
+          JSON.stringify({ source: 'gemini', snapshot: rolledSnap, impact: rolledImpact, plan: rolledPlan }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+        await app.syncPlan();
+        assert.equal(app.state.snapshot.current.istHour, nextHour);
+        assert.equal(app.state.snapshot.current.naqi, rolledSnap.current.naqi);
+        assert.equal(app.state.impact.dose.totalMitigatedUg, rolledImpact.dose.totalMitigatedUg);
+        assert.ok(doc.getElementById('copilot-grounded-meta').textContent.includes(String(rolledSnap.current.naqi)));
+
+        // Stale fallback from /api/plan must NOT overwrite fresh telemetry
+        const staleSnap = { ...buildAirQualitySnapshot({ presetId: 'coastal-moderate', currentHourIst: 12 }), stale: true };
+        globalThis.fetch = async () => new Response(
+          JSON.stringify({ source: 'fallback', snapshot: staleSnap, plan: rolledPlan }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+        await app.syncPlan();
+        assert.equal(app.state.snapshot.current.naqi, rolledSnap.current.naqi);
+        assert.equal(app.state.snapshot.stale, false);
+      } finally {
+        globalThis.fetch = prevFetch;
+        app.destroy();
+      }
+    });
   });
 });

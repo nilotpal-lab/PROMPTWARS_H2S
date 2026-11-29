@@ -7,6 +7,8 @@ import { createApp } from '../server/app.js';
 import { createSlidingRateLimiter } from '../server/cache.js';
 import { createAirQualityService } from '../server/airQualityService.js';
 import { createGeminiService } from '../server/geminiService.js';
+import { buildAirQualitySnapshot } from '../lib/aqi.js';
+import { calculateHouseholdImpact } from '../lib/impact.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -128,6 +130,42 @@ describe('server/app.js & api/index.js — HTTP Contracts, Security Headers & Ab
     assert.equal(staleRes.headers.get('cache-control'), 'no-store');
     const staleBody = await staleRes.json();
     assert.equal(staleBody.stale, true);
+
+    // /api/aqi, /api/plan, and /api/chat presets stay aligned with client IST-hour snapshot and simulator impact
+    const expectedSnap = buildAirQualitySnapshot({ presetId: 'delhi-severe' });
+    const expectedImpact = calculateHouseholdImpact({
+      outdoorPm25: expectedSnap.current.pm25,
+      profile: 'commuter',
+      maskType: 'n95',
+      purifierMode: 'diy_cr_box'
+    });
+    const [aqiPresetRes, planPresetRes, chatPresetRes] = await Promise.all([
+      fetch(`${baseUrl}/api/aqi?preset=delhi-severe`),
+      fetch(`${baseUrl}/api/plan`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ preset: 'delhi-severe', profile: 'commuter', maskType: 'n95', purifierMode: 'diy_cr_box' })
+      }),
+      fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          message: 'When should I open windows?',
+          lang: 'en',
+          context: { preset: 'delhi-severe', profile: 'commuter', maskType: 'n95', purifierMode: 'diy_cr_box' }
+        })
+      })
+    ]);
+    const aqiPresetBody = await aqiPresetRes.json();
+    const planPresetBody = await planPresetRes.json();
+    const chatPresetBody = await chatPresetRes.json();
+    assert.equal(aqiPresetBody.current.istHour, expectedSnap.current.istHour);
+    assert.equal(aqiPresetBody.current.naqi, expectedSnap.current.naqi);
+    assert.equal(planPresetBody.snapshot.current.naqi, expectedSnap.current.naqi);
+    assert.equal(planPresetBody.impact.dose.avoidedUg, expectedImpact.dose.avoidedUg);
+    assert.equal(chatPresetBody.groundedNaqi, expectedSnap.current.naqi);
+    assert.equal(chatPresetBody.citedMetrics.pm25, expectedSnap.current.pm25);
+    assert.equal(chatPresetBody.citedMetrics.avoidedUg, expectedImpact.dose.avoidedUg);
   });
 
   it('validates /api/plan and /api/chat, preserves profile over profiles[0], blocks non-string lang DoS, and contains prompt injection', async () => {

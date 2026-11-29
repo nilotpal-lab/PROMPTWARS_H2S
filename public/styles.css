@@ -764,6 +764,12 @@ select[aria-invalid="true"] {
   border-radius: var(--radius-md);
 }
 
+.table-wrap:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+  border-color: var(--accent);
+}
+
 .data-table {
   width: 100%;
   border-collapse: collapse;
@@ -1198,6 +1204,11 @@ select[aria-invalid="true"] {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.copilot-messages:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: -3px;
 }
 
 .chat-msg {
