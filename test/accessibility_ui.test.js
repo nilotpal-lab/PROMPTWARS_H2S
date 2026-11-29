@@ -1185,4 +1185,338 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
       }
     });
   });
+
+  it('strips CRLF and escapes RFC 5545 delimiters in buildIcsContent to prevent iCalendar injection', async () => {
+    const dom = await loadFrontendDom();
+    await withDomGlobals(dom, async () => {
+      const { buildIcsContent } = await import('../public/js/renderers.js');
+      const maliciousCity = 'Delhi\r\nBEGIN:VALARM\r\nSUMMARY:EVIL;foo,bar\\baz';
+      const ics = buildIcsContent({
+        location: { city: maliciousCity },
+        ventilationWindow: { startHour: 13, endHour: 15, label: '13:00–15:00 IST', avgPm25: 120 }
+      }, 'en');
+
+      assert.doesNotMatch(ics, /\r\nBEGIN:VALARM/);
+      assert.doesNotMatch(ics, /\r\nSUMMARY:EVIL/);
+      assert.match(
+        ics,
+        /SUMMARY:VayuMitra Mid-Day Ventilation \(Delhi BEGIN:VALARM SUMMARY:EVIL\\;foo\\,bar\\\\baz\)\r\n/
+      );
+      assert.match(
+        ics,
+        /SUMMARY:VayuMitra Evening Lock-Down \(Delhi BEGIN:VALARM SUMMARY:EVIL\\;foo\\,bar\\\\baz\)\r\n/
+      );
+
+      // Avoid-confidence in Hindi + missing location/window fallbacks
+      const hiAvoidIcs = buildIcsContent({
+        location: {},
+        ventilationWindow: { label: '14:00–16:00 IST', avgPm25: 260, confidence: 'avoid' }
+      }, 'hi');
+      assert.match(hiAvoidIcs, /VayuMitra त्वरित <5 मिनट फ्लश \(भारत\)/);
+
+      const emptySnapIcs = buildIcsContent(null, 'en');
+      assert.match(emptySnapIcs, /VayuMitra Mid-Day Ventilation \(India\)/);
+    });
+  });
+
+  it('covers remaining renderers.js & app.js fallback, partial-DOM, and state-guard branches (>=90% branch coverage)', async () => {
+    const dom = await loadFrontendDom();
+    const prevFetch = globalThis.fetch;
+
+    try {
+      await withDomGlobals(dom, async () => {
+      const { initApp } = await import('../public/js/app.js');
+      const {
+        collectDomRefs,
+        renderCopilotPanel,
+        renderLocationAndTelemetry,
+        renderPlanSections,
+        renderSimulatorReadout
+      } = await import('../public/js/renderers.js');
+      const doc = dom.window.document;
+      const refs = collectDomRefs(doc);
+
+      // 1. renderers.js fallback & missing-property branches in EN, HI, and non-HI/EN lang
+      renderLocationAndTelemetry(refs, {
+        sourceTier: 'waqi+custom_tier',
+        stale: false,
+        attribution: ['Open-Meteo', { name: 'CPCB' }, {}, null],
+        calibration: { applied: false },
+        location: {},
+        current: { category: 'Severe', grapStage: 'CustomStage', band: 'unknown_band' },
+        ventilationWindow: { confidence: '' },
+        peakSmogWindow: {},
+        tomorrowWindow: { label: '12:00–14:00 IST' },
+        whatChangedToday: null,
+        regionalContext: { fireAlert: { active: true, fireCount: 9, region: 'Punjab' } },
+        hourly24h: []
+      }, 'hi');
+      assert.match(refs['hero-source-tier'].textContent, /WAQI \+ custom_tier/);
+      assert.match(refs['data-attribution'].textContent, /Open-Meteo · CPCB/);
+      assert.match(refs['hero-band-text'].textContent, /CustomStage/);
+      assert.match(refs['fire-alert-body'].textContent, /Punjab/);
+
+      renderLocationAndTelemetry(refs, {
+        sourceTier: '',
+        stale: false,
+        attribution: null,
+        location: null,
+        current: {},
+        ventilationWindow: null,
+        peakSmogWindow: null,
+        tomorrowWindow: {},
+        whatChangedToday: null,
+        regionalContext: null,
+        hourly24h: []
+      }, 'fr');
+      assert.equal(refs['tomorrow-window-row'].hidden, true);
+      assert.match(refs['data-attribution'].textContent, /Open-Meteo CAMS/);
+
+      // Simulator fallback branches: unknown roomSizeGate, 0% dose reduction, roomVolumeM3=0/36/50 in HI, missing impact fields
+      renderSimulatorReadout(refs, {
+        dose: { percentReduced: 0, avoidedUg: 0, totalMitigatedUg: 100, totalBaselineUg: 100 },
+        indoorBox: { cInUgM3: 90, cOutUgM3: 150, indoorOutdoorRatio: 0.6, estimatedCo2Ppm: 800, purifierAch: 1.5, roomSizeGate: 'unknown_gate' },
+        mask: null,
+        communityMultipliers: null
+      }, { roomVolumeM3: 36, outdoorHours: 1, profiles: null }, { current: {} }, 'hi');
+      assert.equal(refs['cadr-gate-badge'].textContent, '');
+      assert.match(refs['room-volume-display'].textContent, /36 m³/);
+      assert.match(refs['sim-reduced-value'].textContent, /^0%/);
+
+      renderSimulatorReadout(refs, {}, { roomVolumeM3: 0, outdoorHours: 1 }, null, 'en');
+      assert.match(refs['room-volume-display'].textContent, /36 m³/);
+      renderSimulatorReadout(refs, { indoorBox: {}, dose: {} }, { roomVolumeM3: 52, outdoorHours: 1 }, { current: {} }, 'hi');
+      assert.match(refs['room-volume-display'].textContent, /52 m³/);
+
+      // Plan fallback branches: planSource='fallback', empty plan subfields, anchor without actions/conflictNote, in-place update without .bullet-list
+      const basePlanState = {
+        lang: 'fr',
+        planSource: 'fallback',
+        checklist: null,
+        snapshot: { location: {}, current: { pm25: 180, naqi: 300 } },
+        household: { profile: 'commuter', profiles: ['commuter'], maskType: 'n95', purifierMode: 'none', roomVolumeM3: 36, outdoorHours: 2 },
+        impact: { dose: { totalMitigatedUg: 100, totalBaselineUg: 200, percentReduced: 50, avoidedUg: 100 }, indoorBox: { cInUgM3: 100 }, mask: {} },
+        plan: {
+          lang: 'en',
+          headlinePlainEnglish: '',
+          medicalRedFlag: { active: true },
+          threeAnchorRoutine: [{ id: 'a1', timeWindow: '08:00', title: 'Test' }],
+          profileGuidance: null,
+          iaqHacks: null,
+          mythBusters: null,
+          commuteAndCommunity: null
+        }
+      };
+      renderPlanSections(refs, { ...basePlanState, lang: 'en' }, () => {});
+      assert.equal(refs['medical-red-flag-banner'].classList.contains('alert-danger'), true);
+      refs['routine-anchors'].querySelector('.bullet-list')?.remove();
+      renderPlanSections(refs, { ...basePlanState, lang: 'en', checklist: { a1: true } }, () => {});
+      renderPlanSections(refs, {
+        ...basePlanState,
+        lang: 'hi',
+        plan: { lang: 'hi', medicalRedFlag: { active: false }, threeAnchorRoutine: null, iaqHacks: {} }
+      }, () => {});
+      renderPlanSections(refs, basePlanState, () => {});
+
+      // Copilot branches: null snapshot, non-array messages, same-count no-op, shrink without aria-live, rebuild with aria-live, user/assistant without meta/safetyNotice
+      const msgBox = refs['copilot-messages'];
+      msgBox.removeAttribute('aria-live');
+      renderCopilotPanel(refs, [{ role: 'user', text: 'Q1' }, { role: 'assistant', text: 'A1' }], null, 'en', () => {});
+      renderCopilotPanel(refs, [{ role: 'user', text: 'Q1' }, { role: 'assistant', text: 'A1' }], null, 'en', () => {});
+      renderCopilotPanel(refs, null, null, 'en', () => {});
+      msgBox.setAttribute('aria-live', 'polite');
+      renderCopilotPanel(refs, [{ role: 'assistant', text: 'A2' }], null, 'en', () => {});
+      assert.equal(msgBox.getAttribute('aria-live'), 'polite');
+
+      // 2. app.js branches on full DOM
+      let chatResolve;
+      let nextPlanResp = { source: 'gemini', snapshot: null, plan: null };
+      const nextAqiResp = {};
+      globalThis.fetch = (url) => {
+        if (String(url).includes('/api/aqi')) {
+          return Promise.resolve(new Response(JSON.stringify(nextAqiResp), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        }
+        if (String(url).includes('/api/chat')) {
+          return new Promise((resolve) => {
+            chatResolve = resolve;
+          });
+        }
+        return Promise.resolve(new Response(JSON.stringify(nextPlanResp), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      };
+
+      const app = initApp(doc);
+      try {
+        // Clicking already-active language button is a no-op
+        doc.getElementById('lang-en-btn').click();
+        assert.equal(app.state.lang, 'en');
+
+        // Simulator ignores input on checkbox and change on range
+        const simForm = doc.getElementById('simulator-form');
+        doc.getElementById('toggle-tadka').dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        doc.getElementById('room-volume-range').dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+        assert.ok(simForm);
+
+        // Commute days empty -> 5 & invalid -> aria-invalid, plus non-numeric calibration
+        const commuteDays = doc.getElementById('commute-days-input');
+        commuteDays.value = '';
+        commuteDays.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        assert.equal(app.state.household.commuteDaysPerWeek, 5);
+        commuteDays.value = '9';
+        commuteDays.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        assert.equal(commuteDays.getAttribute('aria-invalid'), 'true');
+        commuteDays.value = '6';
+        commuteDays.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        assert.equal(app.state.household.commuteDaysPerWeek, 6);
+
+        const calInput = doc.getElementById('calibrated-aqi-input');
+        calInput.value = 'abc';
+        doc.getElementById('calibration-form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+        assert.equal(calInput.getAttribute('aria-invalid'), 'true');
+
+        // Empty-current /api/aqi response keeps previous snapshot
+        const prevCity = app.state.snapshot.location.city;
+        await app.refreshAll({ preset: 'coastal-moderate', city: '', lat: null, lon: null, calibratedAqi: null });
+        assert.equal(app.state.snapshot.location.city, prevCity);
+
+        // /api/plan returning identical snapshot + null plan skips re-adoption; stale->stale update adopts
+        nextPlanResp = { source: 'fallback', snapshot: app.state.snapshot, plan: null };
+        await app.syncPlan();
+        app.state.snapshot = { ...app.state.snapshot, stale: true };
+        nextPlanResp = {
+          source: 'gemini',
+          snapshot: { ...app.state.snapshot, stale: true, current: { ...app.state.snapshot.current, pm25: 199, naqi: 359 } },
+          plan: app.state.plan
+        };
+        await app.syncPlan();
+        assert.equal(app.state.snapshot.current.pm25, 199);
+        assert.equal(app.state.planSource, 'gemini');
+
+        // CITY_NOT_FOUND error object without HTTP status=404
+        globalThis.fetch = () => Promise.reject(Object.assign(new Error('No city'), { code: 'CITY_NOT_FOUND' }));
+        await app.refreshAll({ preset: '', city: 'Nowhere', lat: null, lon: null, calibratedAqi: null });
+        assert.equal(doc.getElementById('city-input').getAttribute('aria-invalid'), 'true');
+
+        // In-flight chat blocks duplicate #copilot-form submit AND duplicate quick-chip click
+        globalThis.fetch = (url) => {
+          if (String(url).includes('/api/chat')) {
+            return new Promise((resolve) => {
+              chatResolve = resolve;
+            });
+          }
+          return Promise.resolve(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        };
+        doc.getElementById('copilot-input').value = 'First in-flight';
+        doc.getElementById('copilot-form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+        doc.getElementById('copilot-input').value = 'Duplicate blocked';
+        doc.getElementById('copilot-form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+        doc.querySelector('.quick-chip-btn').click();
+        assert.equal(doc.getElementById('copilot-input').value, 'Duplicate blocked');
+        chatResolve(new Response(JSON.stringify({ reply: 'Done', source: 'fallback' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        }));
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        // Non-Escape keydown on copilot-dialog does not close it
+        const dialog = doc.getElementById('copilot-dialog');
+        doc.getElementById('open-copilot-btn').click();
+        dialog.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        assert.equal(dialog.hasAttribute('open'), true);
+        dialog.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+
+        // GPS callbacks firing after app.destroy() are safely ignored
+        let gpsOkCb;
+        let gpsErrCb;
+        Object.defineProperty(dom.window.navigator, 'geolocation', {
+          configurable: true,
+          value: {
+            getCurrentPosition: (ok, err) => {
+              gpsOkCb = ok;
+              gpsErrCb = err;
+            }
+          }
+        });
+        doc.getElementById('gps-locate-btn').click();
+        doc.getElementById('gps-locate-btn').click();
+        app.destroy();
+        gpsOkCb({ coords: { latitude: 28.6, longitude: 77.2 } });
+        doc.getElementById('gps-locate-btn').removeAttribute('aria-disabled');
+        gpsErrCb({ code: 2 });
+      } finally {
+        app.destroy();
+      }
+
+      // 3. Partial-DOM guards for app.js (missing copilot-dialog, pm25-table-wrap, outdoor-hours-range, copilot-send-btn, simulator-live, errorEls)
+      const partialDom = new JSDOM(`<!doctype html><html><body>
+        <button id="open-copilot-btn" type="button">Ask</button>
+        <button id="toggle-table-btn" type="button" aria-expanded="false">Show</button>
+        <button id="copy-whatsapp-btn" type="button">Copy</button>
+        <button id="gps-locate-btn" type="button">GPS</button>
+        <form id="city-search-form"><input id="city-input" value=""></form>
+        <form id="calibration-form"><input id="calibrated-aqi-input" value="320"></form>
+        <form id="copilot-form"><input id="copilot-input" value="Hi"></form>
+        <form id="simulator-form">
+          <select id="profile-select"><option value="commuter">C</option></select>
+          <input id="room-volume-range" type="range" value="40">
+        </form>
+      </body></html>`, { url: 'http://localhost/' });
+
+      await withDomGlobals(partialDom, async () => {
+        const pDoc = partialDom.window.document;
+        let pChatResolve;
+        globalThis.fetch = (url) => {
+          if (String(url).includes('/api/chat')) {
+            return new Promise((resolve) => {
+              pChatResolve = resolve;
+            });
+          }
+          return Promise.resolve(new Response(JSON.stringify(app.state.snapshot), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        };
+        const pApp = initApp(pDoc);
+        try {
+          pDoc.getElementById('open-copilot-btn').click();
+          pDoc.getElementById('toggle-table-btn').click();
+
+          pDoc.getElementById('profile-select').dispatchEvent(new partialDom.window.Event('change', { bubbles: true }));
+          const roomEl = pDoc.getElementById('room-volume-range');
+          roomEl.type = 'text';
+          roomEl.value = '';
+          roomEl.dispatchEvent(new partialDom.window.Event('input', { bubbles: true }));
+          roomEl.value = 'not-a-number';
+          roomEl.dispatchEvent(new partialDom.window.Event('input', { bubbles: true }));
+          await new Promise((resolve) => setTimeout(resolve, 400));
+
+          pDoc.getElementById('city-search-form').dispatchEvent(new partialDom.window.Event('submit', { bubbles: true, cancelable: true }));
+          pDoc.getElementById('calibration-form').dispatchEvent(new partialDom.window.Event('submit', { bubbles: true, cancelable: true }));
+
+          Object.defineProperty(partialDom.window.navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: async () => {} }
+          });
+          pDoc.getElementById('copy-whatsapp-btn').click();
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          Object.defineProperty(partialDom.window.navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: async () => { throw new Error('no clipboard'); } }
+          });
+          pDoc.getElementById('copy-whatsapp-btn').click();
+          await new Promise((resolve) => setTimeout(resolve, 10));
+
+          pDoc.getElementById('copilot-form').dispatchEvent(new partialDom.window.Event('submit', { bubbles: true, cancelable: true }));
+          pChatResolve(new Response(JSON.stringify({ reply: 'ok', source: 'fallback' }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+          await new Promise((resolve) => setTimeout(resolve, 15));
+
+          pDoc.getElementById('copilot-input').value = 'Fail test';
+          globalThis.fetch = () => Promise.reject(new Error('Down'));
+          pDoc.getElementById('copilot-form').dispatchEvent(new partialDom.window.Event('submit', { bubbles: true, cancelable: true }));
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        } finally {
+          pApp.destroy();
+        }
+      });
+      });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
 });

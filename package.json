@@ -15,6 +15,7 @@
     "lint": "eslint . --max-warnings 0",
     "test": "node --test test/*.test.js",
     "test:e2e": "node --test test/e2e_journey.test.js",
+    "test:security": "node --test test/api_security.test.js test/validation_cache.test.js",
     "test:coverage": "node --test --experimental-test-coverage test/*.test.js",
     "check": "npm run lint && npm test"
   },

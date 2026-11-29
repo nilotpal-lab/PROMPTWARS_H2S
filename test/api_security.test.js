@@ -1,6 +1,8 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from '../server/app.js';
@@ -435,6 +437,8 @@ describe('server/app.js & api/index.js — HTTP Contracts, Security Headers & Ab
     assert.equal(typeof indexMod.startServer, 'function');
 
     const prevPort = process.env.PORT;
+    const prevExit = process.exit;
+    const prevSigintCount = process.listenerCount('SIGINT');
     process.env.PORT = '45129';
     const liveServer = indexMod.startServer();
     try {
@@ -447,13 +451,103 @@ describe('server/app.js & api/index.js — HTTP Contracts, Security Headers & Ab
       });
       const probe = await fetch('http://127.0.0.1:45129/api/health');
       assert.equal(probe.status, 200);
+
+      let exitCode = null;
+      process.exit = (code) => {
+        exitCode = code;
+      };
+      const closedPromise = new Promise((resolve) => liveServer.once('close', resolve));
+      process.emit('SIGTERM');
+      await closedPromise;
+      assert.equal(exitCode, 0);
     } finally {
-      await new Promise((resolve) => liveServer.close(resolve));
+      process.exit = prevExit;
+      while (process.listenerCount('SIGINT') > prevSigintCount) {
+        const listeners = process.listeners('SIGINT');
+        process.off('SIGINT', listeners[listeners.length - 1]);
+      }
+      if (liveServer.listening) {
+        await new Promise((resolve) => liveServer.close(resolve));
+      }
       if (prevPort === undefined) {
         delete process.env.PORT;
       } else {
         process.env.PORT = prevPort;
       }
     }
+  });
+
+  it('spawns server/index.js as a real subprocess on an ephemeral free port, serves /api/health, and exits cleanly on SIGTERM', async () => {
+    const freePort = await new Promise((resolve, reject) => {
+      const probe = net.createServer();
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', () => {
+        const { port } = probe.address();
+        probe.close((err) => (err ? reject(err) : resolve(port)));
+      });
+    });
+
+    const child = spawn(process.execPath, ['server/index.js'], {
+      cwd: ROOT_DIR,
+      env: { ...process.env, PORT: String(freePort) },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    let stdout = '';
+    let stderr = '';
+    const exitPromise = new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+
+    try {
+      await new Promise((resolve, reject) => {
+        const onEarlyExit = (code, signal) => {
+          clearTimeout(timer);
+          reject(new Error(`Exited early (${code}, ${signal}): ${stderr}`));
+        };
+        const timer = setTimeout(() => {
+          child.off('exit', onEarlyExit);
+          reject(new Error(`Timed out waiting for startup. stdout=${stdout} stderr=${stderr}`));
+        }, 5000);
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk.toString();
+          if (stdout.includes(`VayuMitra listening on http://localhost:${freePort}`)) {
+            clearTimeout(timer);
+            child.off('exit', onEarlyExit);
+            resolve();
+          }
+        });
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+        });
+        child.once('exit', onEarlyExit);
+      });
+
+      const res = await fetch(`http://127.0.0.1:${freePort}/api/health`);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.status, 'ok');
+
+      child.kill('SIGTERM');
+      const exit = await exitPromise;
+      if (process.platform === 'win32') {
+        assert.ok(exit.code === 0 || exit.signal === 'SIGTERM', `Unexpected Windows exit: ${JSON.stringify(exit)}`);
+      } else {
+        assert.equal(exit.code, 0);
+        assert.equal(exit.signal, null);
+      }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await exitPromise.catch(() => {});
+      }
+    }
+  });
+
+  it('enforces least-privilege permissions and npm audit in .github/workflows/ci.yml', async () => {
+    const ciYml = await fs.readFile(path.join(ROOT_DIR, '.github', 'workflows', 'ci.yml'), 'utf8');
+    assert.match(ciYml, /^permissions:\s*\r?\n\s+contents:\s*read\b/m);
+    assert.match(ciYml, /\bnpm\s+audit\b/);
   });
 });

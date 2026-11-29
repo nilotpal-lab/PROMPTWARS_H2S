@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   check-and-test:
     runs-on: ubuntu-latest
@@ -28,5 +31,11 @@ jobs:
       - name: Run lint and tests
         run: npm run check
 
+      - name: Run end-to-end tests
+        run: npm run test:e2e
+
       - name: Run test coverage
         run: npm run test:coverage
+
+      - name: Security audit (production dependencies)
+        run: npm audit --omit=dev --audit-level=high
