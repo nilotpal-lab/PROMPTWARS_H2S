@@ -17,6 +17,9 @@ export function startServer() {
   const server = app.listen(port, () => {
     console.info(`VayuMitra listening on http://localhost:${port}`);
   });
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 5_000;
 
   const shutdown = () => {
     server.close(() => process.exit(0));

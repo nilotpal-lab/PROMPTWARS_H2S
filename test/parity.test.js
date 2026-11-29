@@ -57,6 +57,13 @@ describe('lib/ <-> public/lib/ isomorphic mirror parity', () => {
     assert.equal(pubAqi.usEpaPm25AqiToUgM3(149), 55);
     assert.equal(pubAqi.usEpaPm25AqiToUgM3(600), 650.4);
 
+    const steadySnap = pubAqi.buildAirQualitySnapshot({ presetId: 'coastal-moderate' });
+    const steadyYesterday = pubAqi.buildAirQualitySnapshot({
+      presetId: 'coastal-moderate',
+      yesterday: { peakPm25: steadySnap.current.pm25 }
+    });
+    assert.ok(['better', 'steady', 'worse'].includes(steadyYesterday.whatChangedToday.trend));
+
     assert.equal(pubAqi.computeInversionRisk(null, null).ventilationCoefficient, null);
     assert.equal(pubAqi.computeInversionRisk(350, 2).inversionRisk, 'High');
     assert.equal(pubAqi.computeInversionRisk(650, 2.5).inversionRisk, 'Moderate');

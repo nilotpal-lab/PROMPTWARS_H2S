@@ -24,7 +24,7 @@
   <header class="site-header">
     <div class="container header-inner">
       <div class="brand-group">
-        <img src="/favicon.svg" width="32" height="32" alt="" class="brand-mark">
+        <img src="/favicon.svg" width="32" height="32" alt="" aria-hidden="true" class="brand-mark">
         <div class="brand-text">
           <span class="brand-name">VayuMitra</span>
           <span class="brand-tag" data-i18n="brandTag">Daily Smog &amp; Air Action Guide</span>
@@ -362,7 +362,7 @@
                 <span data-i18n="roomVolumeLabel">Bedroom / room size</span>:
                 <strong class="tabular-nums" id="room-volume-display">36 m³ (~11×12 ft room)</strong>
               </label>
-              <input id="room-volume-range" name="roomVolumeM3" type="range" min="10" max="500" step="2" value="36" aria-valuetext="36 m³ (~11×12 ft room)">
+              <input id="room-volume-range" name="roomVolumeM3" type="range" min="10" max="500" step="2" value="36" aria-valuemin="10" aria-valuemax="500" aria-valuenow="36" aria-valuetext="36 m³ (~11×12 ft room)">
               <p class="gate-line" id="cadr-gate-badge"></p>
             </div>
           </div>
@@ -372,7 +372,7 @@
               <span data-i18n="outdoorHoursLabel">Daily outdoor / transit hours</span>:
               <strong class="tabular-nums" id="outdoor-hours-display">2.5 h</strong>
             </label>
-            <input id="outdoor-hours-range" name="outdoorHours" type="range" min="0" max="16" step="0.5" value="2.5" aria-valuetext="2.5 hours per day">
+            <input id="outdoor-hours-range" name="outdoorHours" type="range" min="0" max="16" step="0.5" value="2.5" aria-valuemin="0" aria-valuemax="16" aria-valuenow="2.5" aria-valuetext="2.5 hours per day">
           </div>
 
           <fieldset class="sim-fieldset">

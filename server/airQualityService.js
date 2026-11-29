@@ -491,7 +491,10 @@ function scoreCpcbRecord(rec, lat, lon, cityToken) {
   if (dist > 0.8 && !cityMatch) {
     return null;
   }
-  const scoredDist = cityMatch ? (dist === 99 ? 0.6 : Math.min(dist, 0.2)) : dist;
+  let scoredDist = dist;
+  if (cityMatch) {
+    scoredDist = dist === 99 ? 0.6 : Math.min(dist, 0.2);
+  }
   return {
     dist: scoredDist,
     val,

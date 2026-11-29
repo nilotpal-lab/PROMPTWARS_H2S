@@ -384,8 +384,12 @@ describe('server/httpClient.js — SSRF Guards, Byte Cap & Secret Redaction', ()
       getReader: () => ({
         read: async () => {
           reads += 1;
-          if (reads === 1) return { done: false, value: undefined };
-          if (reads === 2) return { done: false, value: new Uint8Array(Buffer.from('ok')) };
+          if (reads === 1) {
+            return { done: false, value: undefined };
+          }
+          if (reads === 2) {
+            return { done: false, value: new Uint8Array(Buffer.from('ok')) };
+          }
           return { done: true, value: undefined };
         },
         releaseLock: () => {},
@@ -694,7 +698,12 @@ describe('server/airQualityService.js — Parallel Fan-out, Normalization & Fall
     const aq72 = {
       hourly: {
         time: times72h,
-        pm2_5: times72h.map((_, i) => (i < 24 ? (i === 20 ? 320 : 210) : i % 24 >= 12 && i % 24 <= 15 ? 65 : 180)),
+        pm2_5: times72h.map((_, i) => {
+          if (i < 24) {
+            return i === 20 ? 320 : 210;
+          }
+          return i % 24 >= 12 && i % 24 <= 15 ? 65 : 180;
+        }),
         pm10: times72h.map(() => 220),
         carbon_monoxide: times72h.map(() => 750),
         nitrogen_dioxide: times72h.map(() => 50),

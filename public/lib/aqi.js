@@ -892,10 +892,20 @@ export const SCENARIO_PRESETS = Object.freeze({
  * @param {number} peakToMiddayRatio
  * @returns {Record<string, unknown>}
  */
+function resolveTrend(deltaPm25) {
+  if (deltaPm25 > 12) {
+    return 'worse';
+  }
+  if (deltaPm25 < -12) {
+    return 'better';
+  }
+  return 'steady';
+}
+
 function buildYesterdayDelta(current, yesterday, peakPm25, peakToMiddayRatio) {
   const deltaPm25 = Math.round(peakPm25 - yesterday.peakPm25);
   const deltaNaqi = Number.isFinite(yesterday.naqi) ? Math.round(Number(current.naqi) - yesterday.naqi) : 0;
-  const trend = deltaPm25 > 12 ? 'worse' : deltaPm25 < -12 ? 'better' : 'steady';
+  const trend = resolveTrend(deltaPm25);
   const sign = deltaPm25 >= 0 ? '+' : '';
   return {
     deltaPm25,
@@ -932,7 +942,12 @@ function buildWhatChangedDelta(hourly24h, current, yesterday) {
   }
 
   const highTrap = current.inversionRisk === 'High';
-  const trend = highTrap ? 'worse' : current.inversionRisk === 'Low' ? 'better' : 'steady';
+  let trend = 'steady';
+  if (highTrap) {
+    trend = 'worse';
+  } else if (current.inversionRisk === 'Low') {
+    trend = 'better';
+  }
   return {
     deltaPm25: null,
     deltaNaqi: null,

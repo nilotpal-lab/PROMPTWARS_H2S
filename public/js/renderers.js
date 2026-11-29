@@ -552,9 +552,11 @@ export function renderSimulatorReadout(refs, impact, household, snapshot, lang) 
   setText(refs['cadr-gate-badge'], formatCadrGateText(box, lang));
 
   if (refs['room-volume-range']) {
+    refs['room-volume-range'].setAttribute('aria-valuenow', String(household.roomVolumeM3));
     refs['room-volume-range'].setAttribute('aria-valuetext', roomText);
   }
   if (refs['outdoor-hours-range']) {
+    refs['outdoor-hours-range'].setAttribute('aria-valuenow', String(household.outdoorHours));
     refs['outdoor-hours-range'].setAttribute(
       'aria-valuetext',
       `${hoursFormatted} ${isHi ? 'घंटे प्रतिदिन' : 'hours per day'}`

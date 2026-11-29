@@ -386,7 +386,7 @@ export function createApp(deps = {}) {
   registerAiAndFallbackRoutes(app, { airQualityService, geminiService, aiLimiter });
 
   if (env.VERCEL !== '1') {
-    app.use(express.static(publicDir, { index: 'index.html', maxAge: '1h', etag: true }));
+    app.use(express.static(publicDir, { index: 'index.html', dotfiles: 'deny', maxAge: '1h', etag: true }));
   }
 
   applyErrorMiddleware(app, collectEnvSecrets(env));

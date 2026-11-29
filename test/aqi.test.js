@@ -118,12 +118,20 @@ describe('lib/aqi.js — CPCB NAQI, Unit Conversions & PBL Physics', () => {
   });
 
   it('selects daytime (09:00-18:00 IST) 2h ventilation window and never recommends 3 AM', () => {
-    const mock24h = Array.from({ length: 24 }, (_, h) => ({
-      istHour: h,
-      pm25: h === 3 ? 20 : h >= 13 && h <= 14 ? 75 : 220,
-      pblMeters: h >= 12 && h <= 15 ? 1100 : 250,
-      windSpeed10mMs: h >= 12 && h <= 15 ? 2.5 : 0.8
-    }));
+    const mock24h = Array.from({ length: 24 }, (_, h) => {
+      let pm25 = 220;
+      if (h === 3) {
+        pm25 = 20;
+      } else if (h >= 13 && h <= 14) {
+        pm25 = 75;
+      }
+      return {
+        istHour: h,
+        pm25,
+        pblMeters: h >= 12 && h <= 15 ? 1100 : 250,
+        windSpeed10mMs: h >= 12 && h <= 15 ? 2.5 : 0.8
+      };
+    });
     const win = findVentilationWindow(mock24h);
     assert.equal(win.isDaytime, true);
     assert.equal(win.startHour, 13);
@@ -262,9 +270,10 @@ describe('lib/aqi.js — CPCB NAQI, Unit Conversions & PBL Physics', () => {
     const series48h = Array.from({ length: 48 }, (_, i) => {
       const h = i % 24;
       const isTomorrow = i >= 24;
-      const pm25 = !isTomorrow
-        ? (h >= 12 && h <= 13 ? 85 : 220)
-        : (h >= 14 && h <= 15 ? 55 : 240);
+      let pm25 = h >= 12 && h <= 13 ? 85 : 220;
+      if (isTomorrow) {
+        pm25 = h >= 14 && h <= 15 ? 55 : 240;
+      }
       return {
         time: `2026-11-${isTomorrow ? '26' : '25'}T${String(h).padStart(2, '0')}:00`,
         pm25,
