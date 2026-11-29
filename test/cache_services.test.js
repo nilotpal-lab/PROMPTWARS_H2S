@@ -1447,4 +1447,120 @@ describe('server/geminiService.js — Interactions SDK, Coalescing, Quota & Safe
 
     assert.equal(clauseViolatesSafety('Myth is false: put N95 on infant'.split(':')[1], 420), true);
   });
+
+  it('handles rejecting stream cancel, prototype-safe city/preset lookups, zero-width smuggling, and sdkImporter DI', async () => {
+    const rejectingStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(256));
+      },
+      cancel() {
+        return Promise.reject(new Error('cancel failed'));
+      }
+    });
+    const fetchRejectCancel = async () =>
+      new Response(rejectingStream, {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    await assert.rejects(
+      () => safeFetch('https://air-quality-api.open-meteo.com/v1/air-quality?latitude=28&longitude=77', {
+        fetchImpl: fetchRejectCancel,
+        maxBytes: 64,
+        retries: 0,
+        allowHosts: ALLOWED_HOSTS
+      }),
+      /exceeded 64 byte limit/
+    );
+
+    // Reject URL credentials in distributed Redis base URL and redact errors on Upstash outage
+    let credFetchCalled = false;
+    const rejectedCredLimiter = createDistributedRateLimiter({
+      redisUrl: 'https://user:secret@example.upstash.io',
+      redisToken: 'upstash_tok_123',
+      fetchImpl: async () => {
+        credFetchCalled = true;
+        return new Response('{}', { status: 200 });
+      }
+    });
+    const localHit = await rejectedCredLimiter.consume('1.2.3.4');
+    assert.equal(localHit.allowed, true);
+    assert.equal(credFetchCalled, false);
+
+    const prevToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+    const prevWarn = console.warn;
+    const warnings = [];
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'upstash_super_secret_token_99';
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      const errLimiter = createDistributedRateLimiter({
+        redisUrl: 'https://example.upstash.io',
+        redisToken: 'upstash_super_secret_token_99',
+        fetchImpl: async () => {
+          throw new Error('Redis fail token=upstash_super_secret_token_99');
+        }
+      });
+      const fallbackRes = await errLimiter.consume('5.6.7.8');
+      assert.equal(fallbackRes.allowed, true);
+      assert.ok(warnings.some((w) => w.includes('[REDACTED]') && !w.includes('upstash_super_secret_token_99')));
+    } finally {
+      console.warn = prevWarn;
+      if (prevToken === undefined) {
+        delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      } else {
+        process.env.UPSTASH_REDIS_REST_TOKEN = prevToken;
+      }
+    }
+
+    // Prototype-safe city & preset resolution + offline regional coordinates fallback
+    const aqSvc = createAirQualityService({
+      fetchImpl: async (url) => {
+        if (String(url).includes('geocoding')) {
+          return new Response(JSON.stringify({ results: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        throw new Error('offline');
+      }
+    });
+    await assert.rejects(
+      () => aqSvc.getAirQuality({ city: 'constructor' }),
+      (err) => err?.code === 'CITY_NOT_FOUND' && err?.statusCode === 404
+    );
+
+    const protoPresetRes = await aqSvc.getAirQuality({ preset: 'toString' });
+    assert.equal(protoPresetRes.location.presetId, 'delhi-severe');
+
+    const coastalCoord = await aqSvc.getAirQuality({ lat: 13.08, lon: 80.27 });
+    assert.equal(coastalCoord.stale, true);
+    assert.equal(coastalCoord.location.presetId, 'coastal-moderate');
+
+    const igpCoord = await aqSvc.getAirQuality({ lat: 25.6, lon: 85.1 });
+    assert.equal(igpCoord.stale, true);
+    assert.equal(igpCoord.location.presetId, 'igp-very-poor');
+
+    // Gemini DI sdkImporter path + zero-width character bypass rejection
+    const snap = buildAirQualitySnapshot({ presetId: 'delhi-severe', currentHourIst: 10 });
+    const impact = calculateHouseholdImpact({ snapshot: snap, profile: 'commuter', profiles: ['infant', 'commuter'] });
+    class FakeGenAiSdk {
+      constructor({ apiKey }) {
+        this.apiKey = apiKey;
+        this.interactions = {
+          create: async () => ({
+            status: 'completed',
+            output_text: JSON.stringify({
+              reply: 'Put an N\u200B95 mask on your in\u200Bfant outdoors.'
+            })
+          })
+        };
+      }
+    }
+    const diSvc = createGeminiService({
+      env: { GEMINI_API_KEY: 'fake-di-key' },
+      sdkImporter: async () => ({ GoogleGenAI: FakeGenAiSdk })
+    });
+    const zwRes = await diSvc.answerChat({ message: 'Advice?', history: [], lang: 'en', snapshot: snap, impact });
+    assert.equal(zwRes.source, 'fallback');
+    assert.equal(zwRes.fallbackReason, 'safety_or_schema_rejected');
+  });
 });

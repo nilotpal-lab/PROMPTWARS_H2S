@@ -13,11 +13,12 @@
     "dev": "node --watch --env-file-if-exists=.env server/index.js",
     "sync:lib": "node scripts/sync-lib.mjs",
     "lint": "eslint . --max-warnings 0",
+    "typecheck": "tsc -p jsconfig.json",
     "test": "node --test test/*.test.js",
     "test:e2e": "node --test test/e2e_journey.test.js",
     "test:security": "node --test test/api_security.test.js test/validation_cache.test.js",
-    "test:coverage": "node --test --experimental-test-coverage test/*.test.js",
-    "check": "npm run lint && npm test"
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-exclude=test/** --test-coverage-lines=98 --test-coverage-branches=94 --test-coverage-functions=98 test/*.test.js",
+    "check": "npm run lint && npm run typecheck && npm test"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
@@ -25,8 +26,12 @@
     "helmet": "^8.3.0"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.11",
     "axe-core": "^4.14.1",
     "eslint": "^9.39.5",
-    "jsdom": "^31.0.1"
+    "eslint-plugin-security": "^4.2.1",
+    "jsdom": "^31.0.1",
+    "typescript": "^7.0.2"
   }
 }

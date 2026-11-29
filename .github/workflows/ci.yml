@@ -28,14 +28,14 @@ jobs:
       - name: Verify lib mirror sync
         run: node scripts/sync-lib.mjs --check
 
-      - name: Run lint and tests
+      - name: Run lint, typecheck, and tests
         run: npm run check
 
       - name: Run end-to-end tests
         run: npm run test:e2e
 
-      - name: Run test coverage
+      - name: Run test coverage with thresholds
         run: npm run test:coverage
 
-      - name: Security audit (production dependencies)
-        run: npm audit --omit=dev --audit-level=high
+      - name: Security audit (dependencies)
+        run: npm audit --audit-level=high

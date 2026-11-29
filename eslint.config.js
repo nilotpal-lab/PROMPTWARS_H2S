@@ -1,3 +1,5 @@
+import pluginSecurity from "eslint-plugin-security";
+
 const BROWSER_GLOBALS = {
   AbortController: "readonly",
   AbortSignal: "readonly",
@@ -161,7 +163,18 @@ const SHARED_RULES = {
   curly: "error",
   complexity: ["error", 12],
   "max-depth": ["error", 4],
-  "no-console": ["error", { allow: ["warn", "error"] }]
+  "no-console": ["error", { allow: ["warn", "error"] }],
+  "security/detect-unsafe-regex": "error",
+  "security/detect-non-literal-regexp": "error",
+  "security/detect-eval-with-expression": "error",
+  "security/detect-child-process": "error",
+  "security/detect-new-buffer": "error",
+  "security/detect-buffer-noassert": "error",
+  "security/detect-pseudoRandomBytes": "error",
+  "security/detect-possible-timing-attacks": "error",
+  "security/detect-non-literal-require": "error",
+  "security/detect-disable-mustache-escape": "error",
+  "security/detect-bidi-characters": "error"
 };
 
 export default [
@@ -169,11 +182,14 @@ export default [
     ignores: ["node_modules/**", "shots/**", ".taste-skill/**", "coverage/**"]
   },
   {
-    files: ["**/*.js"],
+    files: ["**/*.js", "**/*.mjs"],
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: "module",
       globals: {}
+    },
+    plugins: {
+      security: pluginSecurity
     },
     rules: SHARED_RULES
   },

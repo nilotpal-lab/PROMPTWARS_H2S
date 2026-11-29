@@ -2,6 +2,7 @@
  * @fileoverview AbortController-protected API client for /api/aqi, /api/plan, and /api/chat.
  */
 
+/** @type {Record<'aqi' | 'plan' | 'chat', AbortController | null>} */
 const CONTROLLERS = {
   aqi: null,
   plan: null,
@@ -23,6 +24,22 @@ function startRequestSignal(channel) {
 }
 
 /**
+ * Build and throw an Error annotated with HTTP status and server error code.
+ * @param {Response} res
+ * @param {Record<string, any> | null} data
+ * @returns {never}
+ */
+function throwApiError(res, data) {
+  const errObj = data && typeof data.error === 'object' ? data.error : null;
+  const msg = (errObj && typeof errObj.message === 'string' && errObj.message) || `Request failed (${res.status})`;
+  /** @type {Error & { status?: number, code?: string | null }} */
+  const err = new Error(msg);
+  err.status = res.status;
+  err.code = errObj && typeof errObj.code === 'string' ? errObj.code : null;
+  throw err;
+}
+
+/**
  * Parse a fetch Response as JSON, enforcing ok status and object payload shape.
  * @param {Response} res
  * @returns {Promise<Record<string, unknown>>}
@@ -31,17 +48,13 @@ async function parseJsonResponse(res) {
   let data = null;
   try {
     data = await res.json();
-  } catch (_err) {
+  } catch {
     if (res.ok) {
       throw new Error('Unexpected non-JSON response from server');
     }
   }
   if (!res.ok) {
-    const msg = data?.error?.message || `Request failed (${res.status})`;
-    const err = new Error(msg);
-    err.status = res.status;
-    err.code = data?.error?.code || null;
-    throw err;
+    throwApiError(res, data);
   }
   if (!data || typeof data !== 'object') {
     throw new Error('Empty JSON payload from server');
@@ -55,7 +68,7 @@ async function parseJsonResponse(res) {
  * @returns {boolean}
  */
 export function isAbortError(err) {
-  return Boolean(err && err.name === 'AbortError');
+  return Boolean(err && typeof err === 'object' && 'name' in err && err.name === 'AbortError');
 }
 
 /**
@@ -74,8 +87,9 @@ export async function fetchAqiSnapshot(query) {
   } else if (query.preset) {
     params.set('preset', String(query.preset));
   }
-  if (Number.isFinite(query.calibratedAqi) && query.calibratedAqi >= 1) {
-    params.set('calibratedAqi', String(Math.round(query.calibratedAqi)));
+  const calValue = Number(query.calibratedAqi);
+  if (query.calibratedAqi !== null && query.calibratedAqi !== '' && Number.isFinite(calValue) && calValue >= 1) {
+    params.set('calibratedAqi', String(Math.round(calValue)));
   }
   params.set('lang', query.lang === 'hi' ? 'hi' : 'en');
 

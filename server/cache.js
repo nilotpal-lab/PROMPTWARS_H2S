@@ -3,6 +3,8 @@
  * / distributed rate limiters with injectable monotonic/mock clock for deterministic testing.
  */
 
+import { redactSecrets } from './httpClient.js';
+
 /**
  * Resolve positive integer configuration with safe bounds.
  * @param {unknown} raw
@@ -55,6 +57,7 @@ function evictOldestIfFull(map, maxEntries) {
  * }}
  */
 export function createRequestCoalescer() {
+  /** @type {Map<string, Promise<unknown>>} */
   const inFlight = new Map();
 
   /**
@@ -67,7 +70,7 @@ export function createRequestCoalescer() {
   function run(key, fn) {
     const existing = inFlight.get(key);
     if (existing) {
-      return existing;
+      return /** @type {Promise<T>} */ (existing);
     }
     let promise;
     try {
@@ -125,6 +128,7 @@ function readValidEntry(store, key, now) {
 export function createTtlCache(options = {}) {
   const maxEntries = resolvePositiveInt(options.maxEntries, 200);
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  /** @type {Map<string, { value: unknown, expiresAt: number }>} */
   const store = new Map();
 
   /**
@@ -184,12 +188,22 @@ export function createTtlCache(options = {}) {
  * @returns {number[]}
  */
 function pruneStamps(stamps, cutoff) {
-  let firstValid = 0;
-  while (firstValid < stamps.length && stamps[firstValid] <= cutoff) {
-    firstValid += 1;
+  const firstValid = stamps.findIndex((stamp) => stamp > cutoff);
+  if (firstValid < 0) {
+    return [];
   }
   return firstValid > 0 ? stamps.slice(firstValid) : [...stamps];
 }
+
+/**
+ * @typedef {{
+ *   allowed: boolean,
+ *   remaining: number,
+ *   limit: number,
+ *   retryAfterSec: number,
+ *   resetAt: number
+ * }} RateLimitResult
+ */
 
 /**
  * Create a bounded sliding-window rate limiter with LRU IP eviction.
@@ -200,13 +214,7 @@ function pruneStamps(stamps, cutoff) {
  *   now?: () => number
  * }} [options]
  * @returns {{
- *   consume: (key: string) => {
- *     allowed: boolean,
- *     remaining: number,
- *     limit: number,
- *     retryAfterSec: number,
- *     resetAt: number
- *   },
+ *   consume: (key: string) => RateLimitResult,
  *   clear: () => void,
  *   readonly size: number
  * }}
@@ -216,12 +224,13 @@ export function createSlidingRateLimiter(options = {}) {
   const maxRequests = resolvePositiveInt(options.maxRequests, 60);
   const maxEntries = resolvePositiveInt(options.maxEntries, 5000);
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  /** @type {Map<string, number[]>} */
   const buckets = new Map();
 
   /**
    * Consume one rate-limit token for `rawKey`.
    * @param {string} rawKey
-   * @returns {{ allowed: boolean, remaining: number, limit: number, retryAfterSec: number, resetAt: number }}
+   * @returns {RateLimitResult}
    */
   function consume(rawKey) {
     const key = String(rawKey || 'anonymous');
@@ -267,19 +276,33 @@ export function createSlidingRateLimiter(options = {}) {
 }
 
 /**
- * Validate Upstash REST base URL (HTTPS required, or localhost/127.0.0.1 for local tests).
+ * Strip trailing slash characters in linear time without backtracking regexes.
+ * @param {string} raw
+ * @returns {string}
+ */
+function stripTrailingSlashes(raw) {
+  let end = raw.length;
+  while (end > 0 && raw.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === raw.length ? raw : raw.slice(0, end);
+}
+
+/**
+ * Validate Upstash REST base URL (HTTPS required, or localhost/127.0.0.1 for local tests),
+ * rejecting embedded credentials, queries, and hash fragments.
  * @param {string | undefined} rawUrl
  * @returns {string | null}
  */
 function normalizeRedisBaseUrl(rawUrl) {
-  const trimmed = String(rawUrl ?? '').trim().replace(/\/+$/, '');
+  const trimmed = stripTrailingSlashes(String(rawUrl ?? '').trim());
   if (!trimmed) {
     return null;
   }
   try {
     const parsed = new URL(trimmed);
     const isLocal = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
-    if (parsed.protocol !== 'https:' && !isLocal) {
+    if ((parsed.protocol !== 'https:' && !isLocal) || parsed.username || parsed.password || parsed.search || parsed.hash) {
       return null;
     }
     return trimmed;
@@ -316,7 +339,7 @@ async function incrementUpstashBucket(cfg) {
     throw new Error(`Upstash REST returned ${res.status}`);
   }
   const payload = await res.json();
-  const count = Number(payload?.[0]?.result);
+  const count = Number(Array.isArray(payload) ? payload[0]?.result : Number.NaN);
   if (!Array.isArray(payload) || payload[0]?.error || !Number.isFinite(count) || count < 1) {
     throw new Error('Invalid Upstash REST pipeline response');
   }
@@ -336,13 +359,7 @@ async function incrementUpstashBucket(cfg) {
  *   now?: () => number
  * }} [options]
  * @returns {{
- *   consume: (rawKey: string) => Promise<{
- *     allowed: boolean,
- *     remaining: number,
- *     limit: number,
- *     retryAfterSec: number,
- *     resetAt: number
- *   }>,
+ *   consume: (rawKey: string) => Promise<RateLimitResult>,
  *   clear: () => void,
  *   readonly size: number
  * }}
@@ -361,11 +378,11 @@ export function createDistributedRateLimiter(options = {}) {
   /**
    * Consume one rate-limit token via Upstash REST, falling back to local sliding limiter on failure.
    * @param {string} rawKey
-   * @returns {Promise<{ allowed: boolean, remaining: number, limit: number, retryAfterSec: number, resetAt: number }>}
+   * @returns {Promise<RateLimitResult>}
    */
   async function consume(rawKey) {
     const key = String(rawKey || 'anonymous');
-    if (!configured) {
+    if (!configured || !baseUrl) {
       return fallbackLimiter.consume(key);
     }
     const currentMs = now();
@@ -384,10 +401,8 @@ export function createDistributedRateLimiter(options = {}) {
         resetAt
       };
     } catch (err) {
-      console.warn(
-        'Upstash distributed rate limiter failed; falling back to local limiter:',
-        err instanceof Error ? err.message : String(err)
-      );
+      const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), [token]);
+      console.warn('Upstash distributed rate limiter failed; falling back to local limiter:', safeErr);
       return fallbackLimiter.consume(key);
     }
   }

@@ -22,23 +22,22 @@ const ENV_SECRET_KEYS = [
 ];
 
 /**
- * Escape regex metacharacters in a literal secret string.
- * @param {string} literal
- * @returns {string}
+ * Ignore non-critical stream cancellation errors after byte-cap or header rejection.
+ * @returns {void}
  */
-function escapeRegExp(literal) {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function ignoreStreamCancelError() {
+  // Stream cancellation errors are non-actionable once the byte limit has already aborted the read.
 }
 
 /**
  * Collect non-trivial secret values from environment variables and extras.
- * @param {readonly string[]} extraSecrets
+ * @param {readonly unknown[]} extraSecrets
  * @returns {string[]}
  */
 function collectSecretValues(extraSecrets) {
   const values = [];
   for (const key of ENV_SECRET_KEYS) {
-    const val = process.env[key];
+    const val = Object.hasOwn(process.env, key) ? Reflect.get(process.env, key) : undefined;
     if (typeof val === 'string' && val.trim().length >= 4) {
       values.push(val.trim());
     }
@@ -54,7 +53,7 @@ function collectSecretValues(extraSecrets) {
 /**
  * Scrub known environment secrets, query/path API tokens, and key headers from text.
  * @param {unknown} text
- * @param {readonly string[]} [extraSecrets]
+ * @param {readonly unknown[]} [extraSecrets]
  * @returns {string}
  */
 export function redactSecrets(text, extraSecrets = []) {
@@ -64,7 +63,7 @@ export function redactSecrets(text, extraSecrets = []) {
   let output = String(text);
 
   for (const secret of collectSecretValues(extraSecrets)) {
-    output = output.replace(new RegExp(escapeRegExp(secret), 'g'), '[REDACTED]');
+    output = output.replaceAll(secret, '[REDACTED]');
   }
 
   output = output.replace(
@@ -131,7 +130,7 @@ async function readStreamWithCap(bodyStream, maxBytes) {
       }
       totalBytes += value.byteLength;
       if (totalBytes > maxBytes) {
-        await reader.cancel('Response exceeded maxBytes limit').catch(() => {});
+        await reader.cancel('Response exceeded maxBytes limit').catch(ignoreStreamCancelError);
         throw new Error(`Response exceeded ${maxBytes} byte limit`);
       }
       chunks.push(value);
@@ -152,7 +151,7 @@ async function readStreamWithCap(bodyStream, maxBytes) {
 async function readResponseTextCapped(response, maxBytes) {
   const contentLength = Number(response.headers?.get?.('content-length') ?? 0);
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    await response.body?.cancel?.().catch(() => {});
+    await response.body?.cancel?.().catch(ignoreStreamCancelError);
     throw new Error(`Response Content-Length ${contentLength} exceeds ${maxBytes} byte limit`);
   }
   if (response.body && typeof response.body.getReader === 'function') {
@@ -168,7 +167,7 @@ async function readResponseTextCapped(response, maxBytes) {
 /**
  * Wrap any fetch/stream error through redactSecrets() while preserving error name.
  * @param {unknown} err
- * @param {readonly string[]} secrets
+ * @param {readonly unknown[]} secrets
  * @returns {Error}
  */
 function wrapRedactedError(err, secrets) {
@@ -181,17 +180,21 @@ function wrapRedactedError(err, secrets) {
 }
 
 /**
- * Wrap a capped response body into a Fetch-compatible response object.
- * @param {Response} response
- * @param {string} bodyText
- * @returns {{
+ * @typedef {{
  *   ok: boolean,
  *   status: number,
  *   headers: Headers,
  *   bodyText: string,
  *   text: () => Promise<string>,
  *   json: () => Promise<unknown>
- * }}
+ * }} GuardedResponse
+ */
+
+/**
+ * Wrap a capped response body into a Fetch-compatible response object.
+ * @param {Response} response
+ * @param {string} bodyText
+ * @returns {GuardedResponse}
  */
 function buildWrappedResponse(response, bodyText) {
   return {
@@ -224,16 +227,9 @@ function isRedirectResponse(response) {
  *   headers?: Record<string, string>,
  *   method?: string,
  *   body?: BodyInit,
- *   secrets?: readonly string[]
+ *   secrets?: readonly unknown[]
  * }} [options]
- * @returns {Promise<{
- *   ok: boolean,
- *   status: number,
- *   headers: Headers,
- *   bodyText: string,
- *   text: () => Promise<string>,
- *   json: () => Promise<unknown>
- * }>}
+ * @returns {Promise<GuardedResponse>}
  */
 export async function safeFetch(url, options = {}) {
   const timeoutMs = options.timeoutMs ?? 3500;

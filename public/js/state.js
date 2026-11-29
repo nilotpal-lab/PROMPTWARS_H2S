@@ -60,7 +60,8 @@ function loadSavedLang() {
   try {
     const val = window.localStorage.getItem('vayumitra:lang');
     return val === 'hi' ? 'hi' : 'en';
-  } catch (_err) {
+  } catch {
+    // Storage unavailable in private mode or test DOM; default to English
     return 'en';
   }
 }
@@ -87,7 +88,8 @@ function loadChecklist(dateKey) {
     const raw = window.localStorage.getItem(`vayumitra:checks:${dateKey}`);
     const parsed = raw ? JSON.parse(raw) : {};
     return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch (_err) {
+  } catch {
+    // Corrupt JSON or blocked storage; treat today's checklist as empty
     return {};
   }
 }
@@ -107,9 +109,10 @@ export function saveChecklist(dateKey, checks) {
 
 /**
  * Create the deterministic 0ms boot state seeded from the Delhi winter smog preset.
- * @returns {Record<string, unknown>}
+ * @returns {Record<string, any>}
  */
 export function createInitialState() {
+  /** @type {Record<string, any>} */
   const baseSnapshot = buildAirQualitySnapshot({ presetId: 'delhi-severe' });
   const hourly24h = baseSnapshot.hourly24h;
   const household = {
@@ -130,6 +133,7 @@ export function createInitialState() {
     communityActions: ['compost_leaves', 'watchman_thermal_gear']
   };
 
+  /** @type {Record<string, any>} */
   const snapshot = {
     ...baseSnapshot,
     sourceTier: 'preset',
@@ -156,10 +160,11 @@ export function createInitialState() {
 
 /**
  * Build validated /api/plan and /api/chat context payload omitting unset optionals.
- * @param {Record<string, unknown>} state
- * @returns {Record<string, unknown>}
+ * @param {Record<string, any>} state
+ * @returns {Record<string, any>}
  */
 export function buildPlanRequestPayload(state) {
+  /** @type {Record<string, any>} */
   const payload = {
     lang: state.lang,
     ...state.household

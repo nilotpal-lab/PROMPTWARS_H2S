@@ -79,6 +79,7 @@ function resolveHourAt(entry, idx) {
  */
 function collectWindowRuns(hourly, startHour, endHour) {
   const span = normalizeHour24(endHour - startHour) || 2;
+  /** @type {Array<[number, number]>} */
   const runs = [];
   let activeStart = -1;
 
@@ -163,7 +164,11 @@ function drawWindowBand(svg, win, hourly, colorHex, patternId) {
  * @param {{ x: number, text: string, color: string } | null} peakLabel
  */
 function drawHeaderBandLabels(svg, ventLabel, peakLabel) {
-  const placed = [ventLabel, peakLabel].filter(Boolean);
+  /** @type {Array<{ x: number, text: string, color: string }>} */
+  const placed = [ventLabel, peakLabel].filter(
+    /** @param {{ x: number, text: string, color: string } | null} entry @returns {entry is { x: number, text: string, color: string }} */
+    (entry) => Boolean(entry)
+  );
   const tooClose = placed.length === 2 && Math.abs(placed[0].x - placed[1].x) < 168;
   if (tooClose) {
     if (placed[0].x <= placed[1].x) {
@@ -273,7 +278,8 @@ function drawCurveAndMarker(svg, values, hourly, maxY, currentHour) {
   });
 
   const linePts = pts.map(([x, y]) => `${x},${y}`).join(' ');
-  const areaPath = `M${pts[0][0]},${PLOT.bottom} L${pts.map(([x, y]) => `${x},${y}`).join(' L')} L${pts[pts.length - 1][0]},${PLOT.bottom} Z`;
+  const pathSegments = pts.map(([x, y]) => `${x},${y}`).join(' L');
+  const areaPath = `M${pts[0][0]},${PLOT.bottom} L${pathSegments} L${pts[pts.length - 1][0]},${PLOT.bottom} Z`;
 
   svg.append(svgEl('path', { d: areaPath, fill: '#0B57D0', 'fill-opacity': 0.08 }));
   svg.append(svgEl('polyline', { points: linePts, fill: 'none', stroke: '#0B57D0', 'stroke-width': 2.5, 'stroke-linejoin': 'round' }));
@@ -307,7 +313,7 @@ function buildChartTitleDesc(snapshot, values, isHi) {
 /**
  * Render non-interactive role="img" 24h PM2.5 curve SVG with hatch bands & header callouts.
  * @param {SVGElement} svg
- * @param {Record<string, unknown>} snapshot
+ * @param {Record<string, any>} snapshot
  * @param {'en' | 'hi'} lang
  */
 export function renderPm25Chart(svg, snapshot, lang) {
@@ -345,7 +351,8 @@ function formatCategoryGrap(item, lang) {
   if (!item.grapStage) {
     return baseCat;
   }
-  const stage = GRAP_LABELS[safeLang][item.grapStage] || item.grapStage;
+  const stageMap = GRAP_LABELS[safeLang];
+  const stage = Object.hasOwn(stageMap, item.grapStage) ? Reflect.get(stageMap, item.grapStage) : item.grapStage;
   return `${baseCat} (${stage})`;
 }
 

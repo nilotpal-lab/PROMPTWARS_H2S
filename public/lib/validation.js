@@ -92,7 +92,7 @@ function inspectForbiddenNode(value, seen, depth) {
     return true;
   }
   for (const key of Object.getOwnPropertyNames(value)) {
-    if (FORBIDDEN_KEYS.has(key) || inspectForbiddenNode(value[key], seen, depth + 1)) {
+    if (FORBIDDEN_KEYS.has(key) || inspectForbiddenNode(Reflect.get(value, key), seen, depth + 1)) {
       return true;
     }
   }
@@ -184,12 +184,15 @@ function parseBoundedNumber(raw, min, max, integerOnly = false) {
 }
 
 /**
- * Check if value is a plain non-array object without forbidden keys.
+ * Return object as plain Record<string, unknown> when free of forbidden keys, else null.
  * @param {unknown} value
- * @returns {boolean}
+ * @returns {Record<string, unknown> | null}
  */
-function isSafePlainObject(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && !hasForbiddenKeys(value);
+function asSafePlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || hasForbiddenKeys(value)) {
+    return null;
+  }
+  return /** @type {Record<string, unknown>} */ (value);
 }
 
 /**
@@ -335,11 +338,11 @@ function validateLangField(rawLang) {
 /**
  * Validate /api/aqi query parameters cleanly.
  * @param {unknown} [query]
- * @returns {{ ok: true, data: Record<string, unknown> } | { ok: false, error: string }}
+ * @returns {ValidationResult}
  */
 export function validateAqiQuery(query) {
-  const q = query === undefined ? {} : query;
-  if (!isSafePlainObject(q)) {
+  const q = asSafePlainObject(query === undefined ? {} : query);
+  if (!q) {
     return { ok: false, error: 'Invalid query object' };
   }
 
@@ -348,6 +351,7 @@ export function validateAqiQuery(query) {
     return { ok: false, error: 'lang must be en or hi' };
   }
 
+  /** @type {Record<string, unknown>} */
   const out = { lang };
   const err = runAqiFieldValidators(q, out);
   if (err) {
@@ -369,6 +373,7 @@ function validateEnumArray(value, allowSet, maxItems, fieldName) {
   if (!Array.isArray(value) || value.length > maxItems) {
     return { ok: false, error: `${fieldName} must be an array of at most ${maxItems} items` };
   }
+  /** @type {string[]} */
   const cleaned = [];
   for (const item of value) {
     if (typeof item !== 'string' || !allowSet.has(item)) {
@@ -408,6 +413,7 @@ function validatePlanBooleans(body, out) {
  * @returns {string | null}
  */
 function validatePlanEnums(body, out) {
+  /** @type {readonly [string, Set<string>, string][]} */
   const checks = [
     ['lang', VALID_LANGS, 'en'],
     ['maskType', VALID_MASKS, 'n95'],
@@ -432,34 +438,43 @@ function validatePlanEnums(body, out) {
 }
 
 /**
+ * Validate an optional enum-array field on body or assign fallback.
+ * @param {Record<string, unknown>} body
+ * @param {string} key
+ * @param {Set<string>} allowed
+ * @param {number} maxItems
+ * @param {Record<string, unknown>} out
+ * @param {readonly string[]} fallback
+ * @returns {string | null}
+ */
+function assignOptionalEnumArray(body, key, allowed, maxItems, out, fallback) {
+  const raw = Reflect.get(body, key);
+  if (raw === undefined) {
+    out[key] = [...fallback];
+    return null;
+  }
+  const res = validateEnumArray(raw, allowed, maxItems, key);
+  if (!res.ok) {
+    return 'error' in res ? res.error : `Invalid ${key}`;
+  }
+  out[key] = res.items.length > 0 ? res.items : [...fallback];
+  return null;
+}
+
+/**
  * Validate profiles and communityActions arrays in /api/plan body.
  * @param {Record<string, unknown>} body
  * @param {Record<string, unknown>} out
  * @returns {string | null}
  */
 function validatePlanArrays(body, out) {
-  const defaultProfiles = out.profile ? [out.profile] : ['commuter'];
-  if (body.profiles !== undefined) {
-    const res = validateEnumArray(body.profiles, VALID_PROFILES, 6, 'profiles');
-    if (!res.ok) {
-      return res.error;
-    }
-    out.profiles = res.items.length > 0 ? res.items : defaultProfiles;
-  } else {
-    out.profiles = defaultProfiles;
+  const defaultProfiles = typeof out.profile === 'string' ? [out.profile] : ['commuter'];
+  const profErr = assignOptionalEnumArray(body, 'profiles', VALID_PROFILES, 6, out, defaultProfiles);
+  if (profErr) {
+    return profErr;
   }
-  out.profile = out.profile ?? out.profiles[0];
-
-  if (body.communityActions !== undefined) {
-    const res = validateEnumArray(body.communityActions, VALID_COMMUNITY_ACTIONS, 3, 'communityActions');
-    if (!res.ok) {
-      return res.error;
-    }
-    out.communityActions = res.items;
-  } else {
-    out.communityActions = [];
-  }
-  return null;
+  out.profile = out.profile ?? /** @type {string[]} */ (out.profiles)[0];
+  return assignOptionalEnumArray(body, 'communityActions', VALID_COMMUNITY_ACTIONS, 3, out, []);
 }
 
 /**
@@ -483,15 +498,17 @@ function runPlanFieldValidators(body, out) {
 /**
  * Validate /api/plan request payload.
  * @param {unknown} body
- * @returns {{ ok: true, data: Record<string, unknown> } | { ok: false, error: string }}
+ * @returns {ValidationResult}
  */
 export function validatePlanRequest(body) {
-  if (!isSafePlainObject(body)) {
+  const safeBody = asSafePlainObject(body);
+  if (!safeBody) {
     return { ok: false, error: 'Request body must be a plain object' };
   }
 
+  /** @type {Record<string, unknown>} */
   const out = {};
-  const err = runPlanFieldValidators(body, out);
+  const err = runPlanFieldValidators(safeBody, out);
   if (err) {
     return { ok: false, error: err };
   }
@@ -500,11 +517,12 @@ export function validatePlanRequest(body) {
 
 /**
  * Validate and sanitize a single chat history turn.
- * @param {unknown} turn
+ * @param {unknown} rawTurn
  * @returns {{ ok: true, item: ChatHistoryTurn } | { ok: false, error: string }}
  */
-function validateChatTurn(turn) {
-  if (!isSafePlainObject(turn) || typeof turn.role !== 'string' || !VALID_CHAT_ROLES.has(turn.role)) {
+function validateChatTurn(rawTurn) {
+  const turn = asSafePlainObject(rawTurn);
+  if (!turn || typeof turn.role !== 'string' || !VALID_CHAT_ROLES.has(turn.role)) {
     return { ok: false, error: 'Invalid chat history entry' };
   }
   const rawText = turn.text ?? turn.content;
@@ -530,11 +548,12 @@ function validateChatHistory(history) {
   if (!Array.isArray(history) || history.length > 6) {
     return { ok: false, error: 'history must be an array of at most 6 turns' };
   }
+  /** @type {ChatHistoryTurn[]} */
   const items = [];
   for (const turn of history) {
     const turnRes = validateChatTurn(turn);
     if (!turnRes.ok) {
-      return turnRes;
+      return { ok: false, error: 'error' in turnRes ? turnRes.error : 'Invalid chat history entry' };
     }
     items.push(turnRes.item);
   }
@@ -543,11 +562,12 @@ function validateChatHistory(history) {
 
 /**
  * Validate /api/chat request payload (message 1..500 chars, history <= 6 turns).
- * @param {unknown} body
+ * @param {unknown} rawBody
  * @returns {ValidationResult}
  */
-export function validateChatRequest(body) {
-  if (!isSafePlainObject(body)) {
+export function validateChatRequest(rawBody) {
+  const body = asSafePlainObject(rawBody);
+  if (!body) {
     return { ok: false, error: 'Request body must be a plain object' };
   }
   const lang = validateLangField(body.lang);
@@ -564,14 +584,16 @@ export function validateChatRequest(body) {
 
   const historyRes = validateChatHistory(body.history);
   if (!historyRes.ok) {
-    return historyRes;
+    return { ok: false, error: 'error' in historyRes ? historyRes.error : 'Invalid history' };
   }
 
+  /** @type {Record<string, unknown>} */
   const out = { message, history: historyRes.items, lang };
   if (body.context !== undefined) {
     const ctxRes = validatePlanRequest(body.context);
     if (!ctxRes.ok) {
-      return { ok: false, error: `Invalid context: ${ctxRes.error}` };
+      const ctxErr = 'error' in ctxRes ? ctxRes.error : 'Invalid context';
+      return { ok: false, error: `Invalid context: ${ctxErr}` };
     }
     out.context = ctxRes.data;
   }

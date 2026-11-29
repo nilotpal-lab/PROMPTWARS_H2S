@@ -447,7 +447,7 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
       const { state } = app;
       const doc = dom.window.document;
       try {
-        const infantBox = doc.querySelector('input[name="profiles"][value="infant"]');
+        const infantBox = doc.querySelector('input[name="profiles[]"][value="infant"]');
         infantBox.checked = true;
         infantBox.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
         const profileSelect = doc.getElementById('profile-select');
@@ -505,17 +505,17 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
         const toggleBtn = doc.getElementById('toggle-table-btn');
         const tableWrap = doc.getElementById('pm25-table-wrap');
         assert.equal(tableWrap.getAttribute('tabindex'), '0');
-        assert.equal(tableWrap.getAttribute('role'), 'region');
+        assert.equal(tableWrap.tagName, 'SECTION');
         assert.equal(tableWrap.getAttribute('aria-labelledby'), 'pm25-table-caption');
         assert.ok(doc.getElementById('pm25-table-caption').textContent.trim().length > 0);
         const multWrap = doc.getElementById('community-multipliers-table').closest('.table-wrap');
         assert.equal(multWrap.getAttribute('tabindex'), '0');
-        assert.equal(multWrap.getAttribute('role'), 'region');
+        assert.equal(multWrap.tagName, 'SECTION');
         assert.equal(multWrap.getAttribute('aria-labelledby'), 'multiplier-table-caption');
         assert.ok(doc.getElementById('multiplier-table-caption').textContent.trim().length > 0);
         const copilotMessagesEl = doc.getElementById('copilot-messages');
         assert.equal(copilotMessagesEl.getAttribute('tabindex'), '0');
-        assert.equal(copilotMessagesEl.getAttribute('role'), 'region');
+        assert.equal(copilotMessagesEl.tagName, 'SECTION');
         assert.ok(copilotMessagesEl.getAttribute('aria-label').trim().length > 0);
 
         assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false');
@@ -654,11 +654,11 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
           doc.getElementById('calibrated-aqi-input').dispatchEvent(new dom.window.Event('input', { bubbles: true }));
 
           // Unchecking all profile checkboxes re-checks commuter fallback in DOM
-          for (const cb of doc.querySelectorAll('input[name="profiles"]')) {
+          for (const cb of doc.querySelectorAll('input[name="profiles[]"]')) {
             cb.checked = false;
           }
-          doc.querySelector('input[name="profiles"][value="infant"]').dispatchEvent(new dom.window.Event('change', { bubbles: true }));
-          assert.equal(doc.querySelector('input[name="profiles"][value="commuter"]').checked, true);
+          doc.querySelector('input[name="profiles[]"][value="infant"]').dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+          assert.equal(doc.querySelector('input[name="profiles[]"][value="commuter"]').checked, true);
 
           // Avoid-confidence 15-min ICS reminder & title
           const avoidIcs = buildIcsContent({
@@ -702,9 +702,13 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
 
   it('meets WCAG 2.2 AA contrast ratio (>= 4.5:1) across all semantic palette pairs in public/styles.css', async () => {
     const css = await fs.readFile(path.join(PUBLIC_DIR, 'styles.css'), 'utf8');
-    const tokens = Object.fromEntries(Array.from(css.matchAll(/(--[a-z0-9-]+):\s*(#[0-9A-Fa-f]{6})/g), (m) => [m[1], m[2]]));
+    const expandHex = (raw) => (raw.length === 4 ? `#${raw[1]}${raw[1]}${raw[2]}${raw[2]}${raw[3]}${raw[3]}` : raw);
+    const tokens = Object.fromEntries(
+      Array.from(css.matchAll(/(--[a-z0-9-]+):\s*(#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{3}))\b/g), (m) => [m[1], expandHex(m[2])])
+    );
     const relLum = (hex) => {
-      const rgb = [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16) / 255);
+      const full = expandHex(hex);
+      const rgb = [1, 3, 5].map((i) => Number.parseInt(full.slice(i, i + 2), 16) / 255);
       const lin = rgb.map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
       return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
     };
@@ -716,6 +720,7 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
       ['--text-primary', '--bg-canvas'],
       ['--text-primary', '--bg-surface'],
       ['--text-secondary', '--bg-surface'],
+      ['--text-secondary', '--bg-raised'],
       ['--text-muted', '--bg-surface'],
       ['--accent-ink', '--accent-soft'],
       ['--sev-good-text', '--sev-good-bg'],
@@ -730,6 +735,8 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
       assert.ok(cr >= 4.5, `WCAG AA contrast < 4.5 for ${fgKey}/${bgKey}: ${cr.toFixed(2)}`);
     }
     assert.ok(ratio('#FFFFFF', tokens['--accent']) >= 4.5, 'Primary CTA button white-on-accent contrast must be >= 4.5');
+    assert.ok(ratio('#FFFFFF', tokens['--btn-disabled-bg']) >= 4.5, 'Primary aria-disabled button white-on-slate contrast must be >= 4.5');
+    assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
     assert.match(css, /\.table-wrap:focus-visible\s*\{[^}]*outline:/s);
     assert.match(css, /\.copilot-messages:focus-visible\s*\{[^}]*outline:/s);
   });
@@ -1102,7 +1109,7 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
         assert.equal(doc.activeElement, openBtn);
 
         // #profile-select change updates outdoor-hours-range default & preset click clears city-input
-        const infantBox = doc.querySelector('input[name="profiles"][value="infant"]');
+        const infantBox = doc.querySelector('input[name="profiles[]"][value="infant"]');
         infantBox.checked = true;
         infantBox.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
         const profSelect = doc.getElementById('profile-select');
@@ -1517,6 +1524,104 @@ describe('Frontend CSP hygiene, XSS escaping, keyboard navigation & WCAG 2.2 AA+
       });
     } finally {
       globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('covers simulator submit sync, dialog Tab/Shift+Tab focus wrap, empty chat guard, null indoorBox, and auto-init bootstrap', async () => {
+    const { bootstrapApp } = await import('../public/js/app.js');
+    const { renderSimulatorReadout } = await import('../public/js/renderers.js');
+    const { bindCopilotDialog, toggleBackgroundInert } = await import('../public/js/ui-controls.js');
+    toggleBackgroundInert(null, true);
+    bootstrapApp(undefined, undefined);
+
+    const prevGlobals = {
+      window: globalThis.window,
+      document: globalThis.document,
+      Event: globalThis.Event,
+      AbortController: globalThis.AbortController,
+      fetch: globalThis.fetch
+    };
+
+    try {
+      let planCalls = 0;
+      globalThis.fetch = (url) => {
+        if (String(url).includes('/api/plan')) {
+          planCalls += 1;
+        }
+        return Promise.resolve(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      };
+
+      // 1. Test auto-init when document.readyState === 'loading'
+      const domLoading = await loadFrontendDom();
+      Object.defineProperty(domLoading.window.document, 'readyState', { configurable: true, value: 'loading' });
+      domLoading.window.__VAYUMITRA_MANUAL_INIT__ = false;
+      Object.assign(globalThis, {
+        window: domLoading.window,
+        document: domLoading.window.document,
+        Event: domLoading.window.Event,
+        AbortController: domLoading.window.AbortController
+      });
+      bootstrapApp(domLoading.window, domLoading.window.document);
+      domLoading.window.document.dispatchEvent(new domLoading.window.Event('DOMContentLoaded'));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.ok(planCalls >= 1);
+
+      // 2. Test auto-init when document.readyState === 'complete'
+      const domReady = await loadFrontendDom();
+      domReady.window.__VAYUMITRA_MANUAL_INIT__ = false;
+      Object.assign(globalThis, {
+        window: domReady.window,
+        document: domReady.window.document,
+        Event: domReady.window.Event,
+        AbortController: domReady.window.AbortController
+      });
+      bootstrapApp(domReady.window, domReady.window.document);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.ok(planCalls >= 2);
+
+      // 3. Test #simulator-form submit trigger, dialog Tab/Shift+Tab focus trap, empty chat, and null box readout
+      const doc = domReady.window.document;
+      const beforeSubmitPlans = planCalls;
+      doc.getElementById('simulator-form').dispatchEvent(new domReady.window.Event('submit', { bubbles: true, cancelable: true }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.ok(planCalls > beforeSubmitPlans);
+
+      const dialog = doc.getElementById('copilot-dialog');
+      const closeBtn = doc.getElementById('close-copilot-btn');
+      const sendBtn = doc.getElementById('copilot-send-btn');
+      const openBtn = doc.getElementById('open-copilot-btn');
+      openBtn.click();
+      sendBtn.focus();
+      const tabForward = new domReady.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      dialog.dispatchEvent(tabForward);
+      assert.equal(doc.activeElement, closeBtn);
+      assert.equal(tabForward.defaultPrevented, true);
+
+      closeBtn.focus();
+      const tabBackward = new domReady.window.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+      dialog.dispatchEvent(tabBackward);
+      assert.equal(doc.activeElement, sendBtn);
+      assert.equal(tabBackward.defaultPrevented, true);
+
+      // Empty copilot submit hits empty-text guard
+      doc.getElementById('copilot-input').value = '   ';
+      doc.getElementById('copilot-form').dispatchEvent(new domReady.window.Event('submit', { bubbles: true, cancelable: true }));
+
+      // Escape closes dialog once without double-focus error, plus empty-focusables Tab guard
+      dialog.dispatchEvent(new domReady.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const emptyDialog = doc.createElement('dialog');
+      doc.body.append(emptyDialog);
+      const emptyAc = new domReady.window.AbortController();
+      bindCopilotDialog({ doc, refs: { 'copilot-dialog': emptyDialog }, signal: emptyAc.signal, onSendChat: () => {} });
+      const emptyTab = new domReady.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      emptyDialog.dispatchEvent(emptyTab);
+      assert.equal(emptyTab.defaultPrevented, true);
+      emptyAc.abort();
+
+      renderSimulatorReadout({ 'cadr-gate-badge': doc.getElementById('cadr-gate-badge') }, { dose: {}, indoorBox: null }, { roomVolumeM3: 36, outdoorHours: 2 }, {}, 'en');
+      assert.equal(doc.getElementById('cadr-gate-badge').textContent, '');
+    } finally {
+      Object.assign(globalThis, prevGlobals);
     }
   });
 });

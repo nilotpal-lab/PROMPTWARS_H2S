@@ -550,4 +550,54 @@ describe('server/app.js & api/index.js — HTTP Contracts, Security Headers & Ab
     assert.match(ciYml, /^permissions:\s*\r?\n\s+contents:\s*read\b/m);
     assert.match(ciYml, /\bnpm\s+audit\b/);
   });
+
+  it('denies dotfile exposure, includes style-src-attr none CSP, handles prototype city names, and handles non-object errors', async () => {
+    const vercelCfg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'vercel.json'), 'utf8'));
+    const vercelCsp = vercelCfg.headers[0].headers.find((h) => h.key === 'Content-Security-Policy').value;
+    assert.match(vercelCsp, /style-src-attr 'none'/);
+
+    const localApp = createApp({ envSecrets: [] });
+    localApp.get('/__test_non_obj_err', (_req, _res, next) => next('primitive-boom'));
+    const errRouterApp = createApp({ envSecrets: [] });
+    const stackLayer = errRouterApp.router.stack.at(-1);
+    const { server: localServer, baseUrl: localBaseUrl } = await listenEphemeral(localApp);
+    try {
+      const envRes = await fetch(`${localBaseUrl}/.env`);
+      assert.ok(envRes.status === 403 || envRes.status === 404, `Expected dotfile denial, got ${envRes.status}`);
+
+      const cspRes = await fetch(`${localBaseUrl}/api/health`);
+      const headerCsp = cspRes.headers.get('content-security-policy') || '';
+      assert.match(headerCsp, /style-src-attr 'none'/);
+
+      const protoRes = await fetch(`${localBaseUrl}/api/aqi?city=constructor`);
+      assert.equal(protoRes.status, 404);
+      const protoBody = await protoRes.json();
+      assert.equal(protoBody.error.code, 'CITY_NOT_FOUND');
+
+      // Exercise global error middleware directly with primitive non-object & null errors
+      if (stackLayer?.handle) {
+        let statusCode = 0;
+        let payload = null;
+        const fakeRes = {
+          headersSent: false,
+          setHeader() {},
+          status(code) { statusCode = code; return this; },
+          json(body) { payload = body; return this; }
+        };
+        const prevErrLog = console.error;
+        console.error = () => {};
+        try {
+          stackLayer.handle('primitive-error', {}, fakeRes, () => {});
+          assert.equal(statusCode, 500);
+          assert.equal(payload.error.code, 'INTERNAL_ERROR');
+          stackLayer.handle(null, {}, fakeRes, () => {});
+          assert.equal(statusCode, 500);
+        } finally {
+          console.error = prevErrLog;
+        }
+      }
+    } finally {
+      await new Promise((resolve) => localServer.close(resolve));
+    }
+  });
 });

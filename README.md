@@ -37,11 +37,12 @@ npm start                            # Start Express server on PORT (loads .env 
 npm run dev                          # Start server in watch mode
 npm run sync:lib                     # Mirror lib/*.js into public/lib/*.js for browser imports
 node scripts/sync-lib.mjs --check    # Verify public/lib/*.js matches lib/*.js
-npm run lint                         # Run ESLint with --max-warnings 0
+npm run lint                         # Run ESLint with --max-warnings 0 (incl. security rules)
+npm run typecheck                    # Run TypeScript checkJs type checking (tsc -p jsconfig.json)
 npm test                             # Run full node:test suite (test/*.test.js)
 npm run test:e2e                     # Run end-to-end journey suite (test/e2e_journey.test.js)
-npm run test:coverage                # Run node:test suite with --experimental-test-coverage
-npm run check                        # Run npm run lint && npm test
+npm run test:coverage                # Run node:test coverage with >=98% lines/funcs & >=94% branches thresholds
+npm run check                        # Run npm run lint && npm run typecheck && npm test
 ```
 
 ## Environment Variables
@@ -72,7 +73,7 @@ Copy `.env.example` to `.env` for local runs (do not commit `.env`). None of the
 ## Repository Layout
 
 ```text
-├── .github/workflows/ci.yml      # GitHub Actions CI (sync check, lint, tests, coverage)
+├── .github/workflows/ci.yml      # GitHub Actions CI (sync check, lint, typecheck, tests, coverage thresholds, audit)
 ├── api/index.js                  # Vercel serverless entrypoint (no port binding)
 ├── lib/                          # Pure isomorphic ES modules (zero Node/browser globals)
 │   ├── aqi.js                    # CPCB NAQI, inverse converters, PBL calibration, presets

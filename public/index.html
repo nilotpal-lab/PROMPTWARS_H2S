@@ -1,4 +1,4 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -8,11 +8,18 @@
   <title>VayuMitra — Daily Smog &amp; Air Action Guide</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="modulepreload" href="/js/dom-helpers.js">
+  <link rel="modulepreload" href="/js/i18n-strings.js">
   <link rel="modulepreload" href="/js/i18n.js">
   <link rel="modulepreload" href="/js/state.js">
   <link rel="modulepreload" href="/js/api.js">
   <link rel="modulepreload" href="/js/charts.js">
+  <link rel="modulepreload" href="/js/ics.js">
+  <link rel="modulepreload" href="/js/copilot-renderer.js">
+  <link rel="modulepreload" href="/js/plan-renderer.js">
   <link rel="modulepreload" href="/js/renderers.js">
+  <link rel="modulepreload" href="/js/ui-controls.js">
+  <link rel="modulepreload" href="/js/location-handlers.js">
   <link rel="modulepreload" href="/lib/aqi.js">
   <link rel="modulepreload" href="/lib/impact.js">
   <link rel="modulepreload" href="/lib/recommender.js">
@@ -131,19 +138,19 @@
     </section>
 
     <div id="alert-stack" class="alert-stack">
-      <div id="fire-alert-banner" class="alert-box alert-warning" role="region" aria-labelledby="fire-alert-title" hidden>
+      <section id="fire-alert-banner" class="alert-box alert-warning" aria-labelledby="fire-alert-title" hidden>
         <div class="alert-content">
           <h2 id="fire-alert-title" class="alert-title" data-i18n="fireAlertTitle">Upwind Stubble-Fire Smoke Alert</h2>
           <p id="fire-alert-body" class="alert-body"></p>
         </div>
-      </div>
+      </section>
 
-      <div id="inversion-banner" class="alert-box alert-info" role="region" aria-labelledby="inversion-title" hidden>
+      <section id="inversion-banner" class="alert-box alert-info" aria-labelledby="inversion-title" hidden>
         <div class="alert-content">
           <h2 id="inversion-title" class="alert-title" data-i18n="inversionTitle">Winter Thermal Inversion Status</h2>
           <p id="inversion-body" class="alert-body"></p>
         </div>
-      </div>
+      </section>
     </div>
 
     <section class="telemetry-section" aria-labelledby="telemetry-heading">
@@ -248,7 +255,7 @@
             </svg>
           </div>
 
-          <div id="pm25-table-wrap" class="table-wrap" role="region" aria-labelledby="pm25-table-caption" tabindex="0" hidden>
+          <section id="pm25-table-wrap" class="table-wrap" aria-labelledby="pm25-table-caption" tabindex="0" hidden>
             <table id="pm25-data-table" class="data-table">
               <caption id="pm25-table-caption" data-i18n="tableCaption">24-hour forecast readings (IST), mixing height, and CPCB NAQI category</caption>
               <thead>
@@ -263,30 +270,32 @@
               </thead>
               <tbody id="pm25-table-body"></tbody>
             </table>
-          </div>
+          </section>
         </article>
 
-        <figure class="card diagram-card">
-          <img
-            src="/assets/winter-inversion-layers.webp"
-            width="800"
-            height="450"
-            decoding="async"
-            data-i18n-alt="inversionDiagramAlt"
-            alt="Cross-section comparison showing daytime solar heating lifting air above 1,200 meters for safe 20-minute cross-ventilation versus a winter night cold lid below 400 meters trapping vehicle, cooking, and burning PM2.5."
-          >
-          <figcaption class="diagram-caption" data-i18n="inversionDiagramCaption">Why VayuMitra never tells families to open windows at 3 AM: cold nights trap smoke below 400 m until midday warmth lifts dispersion</figcaption>
+        <div class="card diagram-card">
+          <figure class="diagram-figure">
+            <img
+              src="/assets/winter-inversion-layers.webp"
+              width="800"
+              height="450"
+              decoding="async"
+              data-i18n-alt="inversionDiagramAlt"
+              alt="Cross-section comparison showing daytime solar heating lifting air above 1,200 meters for safe 20-minute cross-ventilation versus a winter night cold lid below 400 meters trapping vehicle, cooking, and burning PM2.5."
+            >
+            <figcaption class="diagram-caption" data-i18n="inversionDiagramCaption">Why VayuMitra never tells families to open windows at 3 AM: cold nights trap smoke below 400 m until midday warmth lifts dispersion</figcaption>
+          </figure>
           <ul class="diagram-callouts bullet-list" id="inversion-diagram-callouts">
             <li data-i18n="invCallout1">Daytime (&gt;1,200 m mixing layer): Solar warming lifts smog upward — safe 20-min cross-ventilation window.</li>
             <li data-i18n="invCallout2">Night thermal lid (&lt;400 m inversion): Cold air traps vehicle, cooking, and burning PM2.5 at street level — keep windows shut.</li>
             <li data-i18n="invCallout3">Clearing Speed (VC = PBL × Wind): Values under 1,500 m²/s indicate trapped smoke and rapid buildup.</li>
           </ul>
-        </figure>
+        </div>
       </div>
     </section>
 
     <section class="workspace-grid" aria-label="Household simulator and action plan" data-i18n-aria="simulatorAria">
-      <aside class="card simulator-panel" aria-labelledby="simulator-heading">
+      <section class="card simulator-panel" aria-labelledby="simulator-heading">
         <div class="panel-head">
           <h2 id="simulator-heading" class="panel-title" data-i18n="simulatorHeading">Household &amp; Impact Simulator</h2>
           <p class="muted-caption" data-i18n="simulatorSub">Instant dose estimates update as you adjust family members, indoor habits, and commute mode</p>
@@ -313,12 +322,12 @@
           <fieldset class="sim-fieldset">
             <legend class="field-legend" data-i18n="householdMembersLegend">Household members in routine</legend>
             <div class="checkbox-chip-grid" id="profiles-checkbox-grid">
-              <label class="chip-check"><input type="checkbox" name="profiles" value="infant"><span data-i18n="prof_infant">Infant (&lt; 2 yrs)</span></label>
-              <label class="chip-check"><input type="checkbox" name="profiles" value="school_child"><span data-i18n="prof_school_child">School Child (6–14)</span></label>
-              <label class="chip-check"><input type="checkbox" name="profiles" value="elderly_cardiac"><span data-i18n="prof_elderly_cardiac">Elderly / Cardiac</span></label>
-              <label class="chip-check"><input type="checkbox" name="profiles" value="asthmatic"><span data-i18n="prof_asthmatic">Asthmatic</span></label>
-              <label class="chip-check"><input type="checkbox" name="profiles" value="commuter" checked><span data-i18n="prof_commuter">Daily Commuter</span></label>
-              <label class="chip-check"><input type="checkbox" name="profiles" value="outdoor_worker"><span data-i18n="prof_outdoor_worker">Outdoor Worker</span></label>
+              <label class="chip-check"><input type="checkbox" name="profiles[]" value="infant"><span data-i18n="prof_infant">Infant (&lt; 2 yrs)</span></label>
+              <label class="chip-check"><input type="checkbox" name="profiles[]" value="school_child"><span data-i18n="prof_school_child">School Child (6–14)</span></label>
+              <label class="chip-check"><input type="checkbox" name="profiles[]" value="elderly_cardiac"><span data-i18n="prof_elderly_cardiac">Elderly / Cardiac</span></label>
+              <label class="chip-check"><input type="checkbox" name="profiles[]" value="asthmatic"><span data-i18n="prof_asthmatic">Asthmatic</span></label>
+              <label class="chip-check"><input type="checkbox" name="profiles[]" value="commuter" checked><span data-i18n="prof_commuter">Daily Commuter</span></label>
+              <label class="chip-check"><input type="checkbox" name="profiles[]" value="outdoor_worker"><span data-i18n="prof_outdoor_worker">Outdoor Worker</span></label>
             </div>
           </fieldset>
 
@@ -427,13 +436,17 @@
           <fieldset class="sim-fieldset">
             <legend class="field-legend" data-i18n="rwaLegend">RWA &amp; school collective actions</legend>
             <div class="toggle-stack" id="community-actions-group">
-              <label class="toggle-row"><input type="checkbox" name="communityActions" value="compost_leaves" checked><span data-i18n="act_compost_leaves">Compost dry leaves (stop RWA bonfires)</span></label>
-              <label class="toggle-row"><input type="checkbox" name="communityActions" value="watchman_thermal_gear" checked><span data-i18n="act_watchman_thermal_gear">Watchman thermal gear + electric heater</span></label>
-              <label class="toggle-row"><input type="checkbox" name="communityActions" value="school_no_idling_dg_stagger"><span data-i18n="act_school_no_idling_dg_stagger">School-gate no-idling + noon DG test stagger</span></label>
+              <label class="toggle-row"><input type="checkbox" name="communityActions[]" value="compost_leaves" checked><span data-i18n="act_compost_leaves">Compost dry leaves (stop RWA bonfires)</span></label>
+              <label class="toggle-row"><input type="checkbox" name="communityActions[]" value="watchman_thermal_gear" checked><span data-i18n="act_watchman_thermal_gear">Watchman thermal gear + electric heater</span></label>
+              <label class="toggle-row"><input type="checkbox" name="communityActions[]" value="school_no_idling_dg_stagger"><span data-i18n="act_school_no_idling_dg_stagger">School-gate no-idling + noon DG test stagger</span></label>
             </div>
           </fieldset>
+
+          <div class="sim-submit-row">
+            <button type="submit" class="btn btn-secondary sim-sync-btn" id="sync-plan-btn" data-i18n="syncPlanBtn">Update Action Plan</button>
+          </div>
         </form>
-      </aside>
+      </section>
 
       <section class="card action-workspace" aria-labelledby="workspace-heading">
         <div class="workspace-head">
@@ -451,13 +464,13 @@
         <div class="tab-panel" role="tabpanel" id="panel-routine" aria-labelledby="tab-routine" tabindex="0">
           <p class="plan-headline" id="plan-headline"></p>
 
-          <div id="medical-red-flag-banner" class="alert-box alert-danger" role="region" aria-labelledby="red-flag-heading" hidden>
+          <section id="medical-red-flag-banner" class="alert-box alert-danger" aria-labelledby="red-flag-heading" hidden>
             <div class="alert-content">
               <h3 id="red-flag-heading" class="alert-title" data-i18n="redFlagHeading">Medical Safety Alert</h3>
               <p id="red-flag-guidance" class="alert-body"></p>
               <ul id="red-flag-signs" class="bullet-list"></ul>
             </div>
-          </div>
+          </section>
 
           <div class="subhead-row">
             <h3 class="subsection-title" data-i18n="anchorsHeading">3-Anchor Family Daily Routine</h3>
@@ -473,23 +486,25 @@
           <h3 class="subsection-title" data-i18n="iaqTiersHeading">Budget-Tiered Indoor Air Interventions</h3>
           <div id="iaq-hacks-container" class="iaq-tier-grid"></div>
 
-          <figure class="card diagram-card diagram-inline">
-            <img
-              src="/assets/diy-corsi-rosenthal-230v.webp"
-              width="640"
-              height="420"
-              loading="lazy"
-              decoding="async"
-              data-i18n-alt="diyDiagramAlt"
-              alt="Diagram of a 230V/50Hz 4-filter MERV-13 Corsi-Rosenthal cube showing air drawn through all four sides to avoid motor overheating, optional activated carbon pre-wrap for cooking fumes, and sealed base seams."
-            >
-            <figcaption class="diagram-caption" data-i18n="diyDiagramCaption">230V/50Hz safety rule: pair 4 pleated MERV-13 filters in a sealed cube so low air resistance keeps Indian box fan motors cool</figcaption>
+          <div class="card diagram-card diagram-inline">
+            <figure class="diagram-figure">
+              <img
+                src="/assets/diy-corsi-rosenthal-230v.webp"
+                width="640"
+                height="420"
+                loading="lazy"
+                decoding="async"
+                data-i18n-alt="diyDiagramAlt"
+                alt="Diagram of a 230V/50Hz 4-filter MERV-13 Corsi-Rosenthal cube showing air drawn through all four sides to avoid motor overheating, optional activated carbon pre-wrap for cooking fumes, and sealed base seams."
+              >
+              <figcaption class="diagram-caption" data-i18n="diyDiagramCaption">230V/50Hz safety rule: pair 4 pleated MERV-13 filters in a sealed cube so low air resistance keeps Indian box fan motors cool</figcaption>
+            </figure>
             <ul class="diagram-callouts bullet-list" id="diy-diagram-callouts">
               <li data-i18n="diyCallout1">4 pleated MERV-13 filter walls: Draw room air from all 4 sides (~320 m³/h CADR) so 230V/50Hz box fan motors never overheat.</li>
               <li data-i18n="diyCallout2">Sealed cardboard shroud &amp; tape seams: Block bypass leaks around fan corners so air passes through the filter media.</li>
               <li data-i18n="diyCallout3">Optional activated carbon pre-wrap: Traps kitchen tadka fumes &amp; NO₂; never tape a single filter directly onto a 230V fan.</li>
             </ul>
-          </figure>
+          </div>
 
           <h3 class="subsection-title" data-i18n="mythBustersHeading">Smog Myth-Busters</h3>
           <div id="myth-busters-list" class="myth-grid"></div>
@@ -508,7 +523,7 @@
           </div>
 
           <h3 class="subsection-title" data-i18n="multiplierHeading">RWA / Neighbourhood Scale Multiplier</h3>
-          <div class="table-wrap" role="region" aria-labelledby="multiplier-table-caption" tabindex="0">
+          <section class="table-wrap" aria-labelledby="multiplier-table-caption" tabindex="0">
             <table class="data-table" id="community-multipliers-table">
               <caption id="multiplier-table-caption" data-i18n="multiplierCaption">Weekly collective impact if 100, 500, or 1,000 households adopt these actions</caption>
               <thead>
@@ -520,7 +535,7 @@
               </thead>
               <tbody id="community-multipliers-body"></tbody>
             </table>
-          </div>
+          </section>
 
           <div class="whatsapp-card">
             <div class="subhead-row">
@@ -569,7 +584,7 @@
       </section>
     </section>
 
-    <section class="print-sheet-only" id="print-fridge-sheet" aria-hidden="true">
+    <section class="print-sheet-only" id="print-fridge-sheet">
       <h2 id="print-sheet-title">VayuMitra Daily Fridge Action Sheet</h2>
       <p id="print-sheet-summary"></p>
       <div id="print-sheet-anchors"></div>
@@ -596,7 +611,7 @@
 
       <div class="quick-chips" id="copilot-quick-chips" role="group" aria-label="Suggested questions" data-i18n-aria="quickChipsAria"></div>
 
-      <div id="copilot-messages" class="copilot-messages" role="region" aria-label="Conversation messages" data-i18n-aria="copilotMessagesAria" tabindex="0" aria-live="polite" aria-relevant="additions text"></div>
+      <section id="copilot-messages" class="copilot-messages" aria-label="Conversation messages" data-i18n-aria="copilotMessagesAria" tabindex="0" aria-live="polite" aria-relevant="additions text"></section>
 
       <p id="copilot-status" class="status-line copilot-status" role="status" aria-live="polite"></p>
 

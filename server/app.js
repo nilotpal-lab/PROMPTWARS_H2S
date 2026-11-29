@@ -17,10 +17,16 @@ import { redactSecrets } from './httpClient.js';
 
 const DEFAULT_PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../public');
 
+/** @typedef {import('express').Express} ExpressApp */
+/** @typedef {import('express').Request} ExpressRequest */
+/** @typedef {import('express').Response} ExpressResponse */
+/** @typedef {import('express').NextFunction} ExpressNext */
+/** @typedef {import('express').RequestHandler} ExpressHandler */
+
 /**
  * Wrap async route handlers so rejected promises always route to global error middleware.
- * @param {(req: express.Request, res: express.Response, next: express.NextFunction) => Promise<unknown>} fn
- * @returns {express.RequestHandler}
+ * @param {(req: ExpressRequest, res: ExpressResponse, next: ExpressNext) => Promise<unknown>} fn
+ * @returns {ExpressHandler}
  */
 function asyncHandler(fn) {
   return (req, res, next) => {
@@ -30,7 +36,7 @@ function asyncHandler(fn) {
 
 /**
  * Send consistent non-cacheable JSON error envelope.
- * @param {express.Response} res
+ * @param {ExpressResponse} res
  * @param {number} status
  * @param {string} code
  * @param {string} message
@@ -52,7 +58,7 @@ function sendError(res, status, code, message, retryAfterSec) {
  * Build rate-limiting Express middleware for a specific limiter bucket.
  * @param {ReturnType<typeof createSlidingRateLimiter> | ReturnType<typeof createDistributedRateLimiter>} limiter
  * @param {string} prefix
- * @returns {express.RequestHandler}
+ * @returns {ExpressHandler}
  */
 function rateLimitMiddleware(limiter, prefix) {
   return asyncHandler(async (req, res, next) => {
@@ -69,7 +75,7 @@ function rateLimitMiddleware(limiter, prefix) {
 
 /**
  * Configure security headers matching vercel.json CSP and policies 100%.
- * @param {express.Express} app
+ * @param {ExpressApp} app
  * @returns {void}
  */
 function applySecurityMiddleware(app) {
@@ -92,7 +98,8 @@ function applySecurityMiddleware(app) {
           'base-uri': ["'self'"],
           'form-action': ["'self'"],
           'frame-ancestors': ["'none'"],
-          'script-src-attr': ["'none'"]
+          'script-src-attr': ["'none'"],
+          'style-src-attr': ["'none'"]
         }
       },
       frameguard: { action: 'deny' },
@@ -108,28 +115,29 @@ function applySecurityMiddleware(app) {
 
 /**
  * Check whether an error came from Express JSON body parsing.
- * @param {unknown} err
+ * @param {Record<string, unknown>} obj
  * @returns {boolean}
  */
-function isJsonSyntaxError(err) {
-  return err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400);
+function isJsonSyntaxError(obj) {
+  return obj.type === 'entity.parse.failed' || (obj instanceof SyntaxError && obj.status === 400);
 }
 
+/** @type {readonly { match: (err: Record<string, unknown>) => boolean, status: number, code: string, message: string }[]} */
 const KNOWN_HTTP_ERRORS = [
   {
-    match: (err) => err?.code === 'CITY_NOT_FOUND' || err?.statusCode === 404,
+    match: (err) => err.code === 'CITY_NOT_FOUND' || err.statusCode === 404,
     status: 404,
     code: 'CITY_NOT_FOUND',
     message: 'City not found. Try a major Indian city or select a preset.'
   },
   {
-    match: (err) => err?.code === 'GEOCODER_UNAVAILABLE' || err?.statusCode === 503,
+    match: (err) => err.code === 'GEOCODER_UNAVAILABLE' || err.statusCode === 503,
     status: 503,
     code: 'GEOCODER_UNAVAILABLE',
     message: 'Location lookup temporarily unavailable. Please try a preset or retry.'
   },
   {
-    match: (err) => err?.type === 'entity.too.large' || err?.status === 413,
+    match: (err) => err.type === 'entity.too.large' || err.status === 413,
     status: 413,
     code: 'PAYLOAD_TOO_LARGE',
     message: 'Request payload exceeds 16kb limit'
@@ -145,11 +153,15 @@ const KNOWN_HTTP_ERRORS = [
 /**
  * Handle known structured HTTP error conditions (404 city, 503 geocoder, 413 payload, 400 JSON).
  * @param {unknown} err
- * @param {express.Response} res
+ * @param {ExpressResponse} res
  * @returns {boolean}
  */
 function handleKnownHttpError(err, res) {
-  const mapped = KNOWN_HTTP_ERRORS.find((entry) => entry.match(err));
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const errRecord = /** @type {Record<string, unknown>} */ (err);
+  const mapped = KNOWN_HTTP_ERRORS.find((entry) => entry.match(errRecord));
   if (!mapped) {
     return false;
   }
@@ -159,12 +171,12 @@ function handleKnownHttpError(err, res) {
 
 /**
  * Register global JSON parse, payload-size, and unexpected error handlers.
- * @param {express.Express} app
+ * @param {ExpressApp} app
  * @param {readonly string[]} secrets
  * @returns {void}
  */
 function applyErrorMiddleware(app, secrets) {
-  app.use((err, _req, res, _next) => {
+  app.use((/** @type {unknown} */ err, /** @type {ExpressRequest} */ _req, /** @type {ExpressResponse} */ res, /** @type {ExpressNext} */ _next) => {
     if (handleKnownHttpError(err, res)) {
       return;
     }
@@ -200,7 +212,7 @@ function collectEnvSecrets(env) {
     env.DATA_GOV_IN_API_KEY,
     env.NASA_FIRMS_MAP_KEY,
     env.UPSTASH_REDIS_REST_TOKEN
-  ].filter(Boolean);
+  ].filter(/** @type {(v: string | undefined) => v is string} */ ((v) => Boolean(v)));
 }
 
 /**
@@ -233,7 +245,7 @@ function buildRateLimiter(env, now, maxRequests) {
  * @param {ReturnType<typeof createAirQualityService>} airQualityService
  * @param {Record<string, unknown>} params
  * @param {string} lang
- * @returns {Promise<{ snapshot: Record<string, unknown>, focusProfile: string, impact: Record<string, unknown> }>}
+ * @returns {Promise<{ snapshot: Record<string, any>, focusProfile: string, impact: Record<string, any> }>}
  */
 async function resolveRequestContext(airQualityService, params, lang) {
   const snapshot = await airQualityService.getAirQuality({
@@ -245,8 +257,8 @@ async function resolveRequestContext(airQualityService, params, lang) {
     calibratedPm25: params.calibratedPm25,
     lang
   });
-  const focusProfile =
-    params.profile ?? (Array.isArray(params.profiles) ? params.profiles[0] : undefined) ?? 'commuter';
+  const firstProfile = Array.isArray(params.profiles) ? params.profiles[0] : undefined;
+  const focusProfile = String(params.profile ?? firstProfile ?? 'commuter');
   const impact = calculateHouseholdImpact({
     ...params,
     profile: focusProfile,
@@ -257,7 +269,7 @@ async function resolveRequestContext(airQualityService, params, lang) {
 
 /**
  * Register /api/health and /api/aqi routes.
- * @param {express.Express} app
+ * @param {ExpressApp} app
  * @param {{
  *   airQualityService: ReturnType<typeof createAirQualityService>,
  *   aqiLimiter: ReturnType<typeof createSlidingRateLimiter> | ReturnType<typeof createDistributedRateLimiter>,
@@ -298,7 +310,7 @@ function registerHealthAndAqiRoutes(app, { airQualityService, aqiLimiter, now })
 
 /**
  * Register /api/plan and /api/chat routes plus /api 404 fallback.
- * @param {express.Express} app
+ * @param {ExpressApp} app
  * @param {{
  *   airQualityService: ReturnType<typeof createAirQualityService>,
  *   geminiService: ReturnType<typeof createGeminiService>,
@@ -318,7 +330,8 @@ function registerAiAndFallbackRoutes(app, { airQualityService, geminiService, ai
         return;
       }
       const v = check.data;
-      const { snapshot, focusProfile, impact } = await resolveRequestContext(airQualityService, v, v.lang);
+      const lang = String(v.lang);
+      const { snapshot, focusProfile, impact } = await resolveRequestContext(airQualityService, v, lang);
       const baselinePlan = generateDeterministicPlan({ snapshot, impact, ...v, profile: focusProfile });
       const result = await geminiService.enhancePlan({ snapshot, impact, baselinePlan, validated: v });
       res.json(result);
@@ -336,11 +349,13 @@ function registerAiAndFallbackRoutes(app, { airQualityService, geminiService, ai
         return;
       }
       const v = check.data;
-      const { snapshot, impact } = await resolveRequestContext(airQualityService, v.context ?? {}, v.lang);
+      const lang = String(v.lang);
+      const ctxParams = v.context && typeof v.context === 'object' ? /** @type {Record<string, unknown>} */ (v.context) : {};
+      const { snapshot, impact } = await resolveRequestContext(airQualityService, ctxParams, lang);
       const result = await geminiService.answerChat({
-        message: v.message,
-        history: v.history,
-        lang: v.lang,
+        message: String(v.message),
+        history: Array.isArray(v.history) ? v.history : [],
+        lang,
         snapshot,
         impact
       });
@@ -364,7 +379,7 @@ function registerAiAndFallbackRoutes(app, { airQualityService, geminiService, ai
  *   aiLimiter?: ReturnType<typeof createSlidingRateLimiter> | ReturnType<typeof createDistributedRateLimiter>,
  *   publicDir?: string
  * }} [deps]
- * @returns {express.Express}
+ * @returns {ExpressApp}
  */
 export function createApp(deps = {}) {
   const env = deps.env ?? process.env;

@@ -261,10 +261,36 @@ describe('lib/ <-> public/lib/ isomorphic mirror parity', () => {
       { message: ' '.repeat(1001) },
       { message: 'hi', history: 'bad' },
       { message: 'hi', history: [{ role: 'user', text: '<<<>>>' }] },
-      { message: 'hi', context: { maskType: 'bad' } }
+      { message: 'hi', context: { maskType: 'bad' } },
+      { message: 'hi', history: [null, { role: 'user' }, { role: 'invalid', text: 'abc' }, 'str'] }
     ];
     for (const c of chats) {
       assert.deepEqual(pubVal.validateChatRequest(c), libVal.validateChatRequest(c));
     }
+
+    let deep = { ok: true };
+    for (let i = 0; i < 25; i += 1) {
+      deep = { nested: deep };
+    }
+    const tamperedProto = Object.setPrototypeOf({ city: 'Delhi' }, { extra: 1 });
+    assert.equal(pubVal.hasForbiddenKeys(deep), libVal.hasForbiddenKeys(deep));
+    assert.equal(pubVal.hasForbiddenKeys(tamperedProto), true);
+    assert.deepEqual(pubVal.validateAqiQuery(undefined), libVal.validateAqiQuery(undefined));
+    assert.deepEqual(pubVal.validateAqiQuery(123), libVal.validateAqiQuery(123));
+    assert.deepEqual(pubVal.validateAqiQuery({ lang: 'fr' }), libVal.validateAqiQuery({ lang: 'fr' }));
+    assert.deepEqual(pubVal.validateAqiQuery({ lat: 99, lon: 77 }), libVal.validateAqiQuery({ lat: 99, lon: 77 }));
+    assert.deepEqual(pubVal.validateAqiQuery({ lat: 28, lon: 'bad' }), libVal.validateAqiQuery({ lat: 28, lon: 'bad' }));
+    assert.deepEqual(pubVal.validateAqiQuery({ calibratedAqi: {} }), libVal.validateAqiQuery({ calibratedAqi: {} }));
+    assert.deepEqual(pubVal.validateAqiQuery({ calibratedAqi: 1000 }), libVal.validateAqiQuery({ calibratedAqi: 1000 }));
+    assert.deepEqual(pubVal.validateAqiQuery({ city: 'Lucknow', preset: 'igp-very-poor' }), libVal.validateAqiQuery({ city: 'Lucknow', preset: 'igp-very-poor' }));
+    assert.deepEqual(pubVal.validateAqiQuery({ city: 42 }), libVal.validateAqiQuery({ city: 42 }));
+    assert.deepEqual(pubVal.validatePlanRequest({ profile: 'alien' }), libVal.validatePlanRequest({ profile: 'alien' }));
+    assert.deepEqual(pubVal.validatePlanRequest({ roomVolumeM3: 'huge' }), libVal.validatePlanRequest({ roomVolumeM3: 'huge' }));
+    assert.deepEqual(pubVal.validateChatRequest(123), libVal.validateChatRequest(123));
+    assert.deepEqual(pubVal.validateChatRequest({ message: 42 }), libVal.validateChatRequest({ message: 42 }));
+    assert.deepEqual(
+      pubVal.validateChatRequest({ message: 'hi', history: [{ role: 'user', text: 'hello' }] }),
+      libVal.validateChatRequest({ message: 'hi', history: [{ role: 'user', text: 'hello' }] })
+    );
   });
 });
